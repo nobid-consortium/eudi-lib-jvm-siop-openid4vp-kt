@@ -15,6 +15,7 @@
  */
 package eu.europa.ec.eudi.openid4vp.dcql
 
+import eu.europa.ec.eudi.openid4vp.Format
 import kotlin.test.Test
 import kotlin.test.fail
 
@@ -39,7 +40,7 @@ class DCQLRulesTest {
     @Test
     fun whenCredentialsIsEmptyAnExceptionIsRaised() {
         try {
-            Credentials(emptyList())
+            DCQL(credentials = emptyList())
             fail("DCQL cannot have an empty credentials attribute")
         } catch (_: IllegalArgumentException) {
             // ok
@@ -50,9 +51,11 @@ class DCQLRulesTest {
     fun whenCredentialsContainsEntriesWithTheSameIdAnExceptionIsRaised() {
         try {
             val id = QueryId("id")
-            Credentials(
-                CredentialQuery.mdoc(id, DCQLMetaMsoMdocExtensions(MsoMdocDocType("foo"))),
-                CredentialQuery.sdJwtVc(id, DCQLMetaSdJwtVcExtensions(vctValues = listOf("bar"))),
+            DCQL(
+                credentials = listOf(
+                    CredentialQuery(id = id, format = Format.MsoMdoc),
+                    CredentialQuery(id = id, format = Format.SdJwtVc),
+                ),
             )
             fail("CredentialQuery ids must be unique")
         } catch (_: IllegalArgumentException) {
@@ -63,12 +66,12 @@ class DCQLRulesTest {
     @Test
     fun whenCredentialsSetIsEmptyAnExceptionIsRaised() {
         try {
-            Credentials(
-                CredentialQuery.mdoc(
-                    QueryId("id1"),
-                    DCQLMetaMsoMdocExtensions(MsoMdocDocType("foo")),
-                    claimSets = emptyList(),
+            DCQL(
+                credentials = listOf(
+                    CredentialQuery(id = QueryId("id1"), format = Format.MsoMdoc),
+                    CredentialQuery(id = QueryId("id2"), format = Format.SdJwtVc),
                 ),
+                credentialSets = listOf(),
             )
             fail("credentialSets, if provided, cannot be empty")
         } catch (_: IllegalArgumentException) {

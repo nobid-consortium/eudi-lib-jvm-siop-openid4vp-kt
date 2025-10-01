@@ -15,52 +15,26 @@
  */
 package eu.europa.ec.eudi.openid4vp.internal.request
 
-import com.nimbusds.jose.JWSObject
+import com.eygraber.uri.Uri
+import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.SignedJWT
 import eu.europa.ec.eudi.openid4vp.*
-import eu.europa.ec.eudi.openid4vp.internal.JwsJson
-import eu.europa.ec.eudi.openid4vp.internal.JwsJson.Companion.flatten
-import eu.europa.ec.eudi.openid4vp.internal.decodePayloadAs
 import eu.europa.ec.eudi.openid4vp.internal.ensure
-import eu.europa.ec.eudi.openid4vp.internal.jsonSupport
 import eu.europa.ec.eudi.openid4vp.internal.request.UnvalidatedRequest.JwtSecured.PassByReference
 import eu.europa.ec.eudi.openid4vp.internal.request.UnvalidatedRequest.JwtSecured.PassByValue
 import io.ktor.client.*
-import io.ktor.http.*
-import io.ktor.util.*
+import io.ktor.client.call.body
+import io.ktor.client.request.get
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.http.ContentType
+import io.ktor.http.contentType
+import kotlinx.serialization.Required
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 import java.net.URI
 import java.net.URL
-
-@Serializable
-@JvmInline
-internal value class VerifierInfoTO(val value: JsonArray) {
-    init {
-        require(value.isNotEmpty())
-        require(value.all { it is JsonObject })
-    }
-
-    override fun toString(): String = value.toString()
-
-    val values: List<JsonObject>
-        get() = value.map { it.jsonObject }
-}
-
-@Serializable
-@JvmInline
-internal value class TransactionDataTO(val value: JsonArray) {
-    init {
-        require(value.isNotEmpty())
-        require(value.all { it is JsonPrimitive && it.isString })
-    }
-
-    override fun toString(): String = value.toString()
-
-    val values: List<String>
-        get() = value.map { it.jsonPrimitive.content }
-}
 
 /**
  * The data of an OpenID4VP authorization request or SIOP Authentication request
@@ -70,18 +44,20 @@ internal value class TransactionDataTO(val value: JsonArray) {
 @Serializable
 internal data class UnvalidatedRequestObject(
     @SerialName("client_metadata") val clientMetaData: JsonObject? = null,
-    @SerialName(OpenId4VPSpec.NONCE) val nonce: String? = null,
+    @Required val nonce: String? = null,
     @SerialName("client_id") val clientId: String? = null,
     @SerialName("response_type") val responseType: String? = null,
     @SerialName("response_mode") val responseMode: String? = null,
     @SerialName(OpenId4VPSpec.RESPONSE_URI) val responseUri: String? = null,
+    @SerialName(OpenId4VPSpec.PRESENTATION_DEFINITION) val presentationDefinition: JsonObject? = null,
+    @SerialName(OpenId4VPSpec.PRESENTATION_DEFINITION_URI) val presentationDefinitionUri: String? = null,
     @SerialName(OpenId4VPSpec.DCQL_QUERY) val dcqlQuery: JsonObject? = null,
     @SerialName("redirect_uri") val redirectUri: String? = null,
     @SerialName("scope") val scope: String? = null,
+    @SerialName("supported_algorithm") val supportedAlgorithm: String? = null,
     @SerialName("state") val state: String? = null,
     @SerialName("id_token_type") val idTokenType: String? = null,
-    @SerialName(OpenId4VPSpec.TRANSACTION_DATA) val transactionData: TransactionDataTO? = null,
-    @SerialName(OpenId4VPSpec.VERIFIER_INFO) val verifierInfo: VerifierInfoTO? = null,
+    @SerialName(OpenId4VPSpec.TRANSACTION_DATA) val transactionData: List<String>? = null,
 )
 
 enum class RequestUriMethod {
@@ -126,19 +102,16 @@ internal sealed interface UnvalidatedRequest {
         /**
          * Convenient method for parsing a URI representing an OAUTH2 Authorization request.
          */
-        fun make(uriStr: String): Result<UnvalidatedRequest> = runCatchingCancellable {
-            val requestParams = with(URI.create(uriStr)) {
-                toKtorUrl().parameters.toMap().mapValues { it.value.first() }
-            }
-
+        fun make(uriStr: String): Result<UnvalidatedRequest> = runCatching {
+            val uri = Uri.parse(uriStr)
             fun clientId(): String =
-                requestParams["client_id"]
+                uri.getQueryParameter("client_id")
                     ?: throw RequestValidationError.MissingClientId.asException()
 
-            val requestValue = requestParams["request"]
-            val requestUriValue = requestParams["request_uri"]
+            val requestValue = uri.getQueryParameter("request")
+            val requestUriValue = uri.getQueryParameter("request_uri")
             val requestUriMethod =
-                requestParams["request_uri_method"]?.let { value ->
+                uri.getQueryParameter("request_uri_method")?.let { value ->
                     when (value) {
                         "get" -> RequestUriMethod.GET
                         "post" -> RequestUriMethod.POST
@@ -161,73 +134,111 @@ internal sealed interface UnvalidatedRequest {
                     PassByReference(clientId(), requestUri, requestUriMethod)
                 }
 
-                else -> notSecured(requestParams)
+                else -> notSecured(uri)
             }
         }
 
         /**
-         * Populates a [Plain] from the request parameters of an authorization request
+         * Populates a [Plain] from the query parameters of the given [uri]
          */
-        private fun notSecured(requestParams: Map<String, String?>): Plain {
+        private fun notSecured(uri: Uri): Plain {
             fun jsonObject(p: String): JsonObject? =
-                requestParams[p]?.let { Json.parseToJsonElement(it).jsonObject }
+                uri.getQueryParameter(p)?.let { Json.parseToJsonElement(it).jsonObject }
 
             fun jsonArray(p: String): JsonArray? =
-                requestParams[p]?.let { Json.parseToJsonElement(it).jsonArray }
+                uri.getQueryParameter(p)?.let { Json.parseToJsonElement(it).jsonArray }
 
             return Plain(
                 UnvalidatedRequestObject(
-                    responseType = requestParams["response_type"],
+                    responseType = uri.getQueryParameter("response_type"),
+                    presentationDefinition = jsonObject(OpenId4VPSpec.PRESENTATION_DEFINITION),
+                    presentationDefinitionUri = uri.getQueryParameter(OpenId4VPSpec.PRESENTATION_DEFINITION_URI),
                     dcqlQuery = jsonObject(OpenId4VPSpec.DCQL_QUERY),
-                    scope = requestParams["scope"],
-                    nonce = requestParams["nonce"],
-                    responseMode = requestParams["response_mode"],
+                    scope = uri.getQueryParameter("scope"),
+                    nonce = uri.getQueryParameter("nonce"),
+                    responseMode = uri.getQueryParameter("response_mode"),
                     clientMetaData = jsonObject("client_metadata"),
-                    clientId = requestParams["client_id"],
-                    responseUri = requestParams[OpenId4VPSpec.RESPONSE_URI],
-                    redirectUri = requestParams["redirect_uri"],
-                    state = requestParams["state"],
-                    transactionData = jsonArray(OpenId4VPSpec.TRANSACTION_DATA)?.let { TransactionDataTO(it) },
-                    verifierInfo = jsonArray(OpenId4VPSpec.VERIFIER_INFO)?.let { VerifierInfoTO(it) },
+                    clientId = uri.getQueryParameter("client_id"),
+                    responseUri = uri.getQueryParameter(OpenId4VPSpec.RESPONSE_URI),
+                    redirectUri = uri.getQueryParameter("redirect_uri"),
+                    state = uri.getQueryParameter("state"),
+                    transactionData = jsonArray(OpenId4VPSpec.TRANSACTION_DATA)?.map { it.jsonPrimitive.content },
                 ),
             )
         }
     }
 }
 
-internal sealed interface ReceivedRequest {
-    data class Unsigned(val requestObject: UnvalidatedRequestObject) : ReceivedRequest
-    data class Signed(val jwsJson: JwsJson) : ReceivedRequest {
-        companion object {
-            operator fun invoke(signedJwt: SignedJWT): Signed = Signed(JwsJson.from(signedJwt).getOrThrow())
-        }
-    }
+internal sealed interface FetchedRequest {
+    data class Plain(val requestObject: UnvalidatedRequestObject) : FetchedRequest
+    data class JwtSecured(val clientId: String, val jwt: SignedJWT) : FetchedRequest
 }
-
-/**
- * Decomposes a Nimbus [SignedJWT] into [JwsJson].
- */
-private fun JwsJson.Companion.from(signedJwt: SignedJWT): Result<JwsJson> = runCatchingCancellable {
-    require(signedJwt.state == JWSObject.State.SIGNED) { "JWS is not signed" }
-    val compactFormString =
-        "${signedJwt.header.toBase64URL()}.${signedJwt.payload.toBase64URL()}.${signedJwt.signature}"
-    JwsJson.from(compactFormString).getOrThrow()
-}
-
-internal fun ReceivedRequest.Signed.toSignedJwts(): List<SignedJWT> =
-    jwsJson.flatten().map {
-        SignedJWT.parse("${it.protected}.${it.payload}.${it.signature}")
-    }
 
 internal class DefaultAuthorizationRequestResolver(
     private val siopOpenId4VPConfig: SiopOpenId4VPConfig,
-    private val httpClient: HttpClient,
+    private val httpKtorHttpClientFactory: KtorHttpClientFactory,
 ) : AuthorizationRequestResolver {
 
     override suspend fun resolveRequestUri(uri: String): Resolution =
-        with(httpClient) {
-            resolveRequestUri(uri)
+        httpKtorHttpClientFactory().use { httpClient ->
+            with(httpClient) {
+                resolveRequestUri(uri)
+            }
         }
+
+    // [customization] Adding feature of payment
+    override suspend fun resolvePaymentUri(uri: String, pspUri: String, credentialId4Payment: String): Resolution {
+        // Get psp metadata
+        val psp = httpKtorHttpClientFactory().use { httpClient ->
+            var response = httpClient.get(pspUri).body<String>()
+
+            // [customization Bamcomat]
+            // reason: Bamcomat endpoint return Json with "escape character"
+            if (response.startsWith("\"") && response.endsWith("\"")) {
+                response = response.removePrefix("\"").removeSuffix("\"")
+            }
+            if (response.contains("\\\"")) {
+                response = response.replace("\\\"", "\"")
+            }
+            response
+        }
+
+        // Extract msct_uri from Json response
+        var msctUri = try {
+            val pspMetadata = Json.parseToJsonElement(psp).jsonObject
+            val schema = pspMetadata.getValue("schemes")
+            val entries = schema.jsonObject.entries.first()
+            entries.value.jsonObject.getValue("msct_uri").jsonPrimitive.content
+        } catch (e: Exception) {
+            throw IllegalArgumentException("PSP Metadata not well formatted")
+        }
+
+        // Adding to msct_uri the credential id for payment
+        msctUri = msctUri.plus("/").plus(credentialId4Payment)
+
+        // Submitting msct_uri
+        val jwt = httpKtorHttpClientFactory().use { httpClient ->
+            var response = httpClient.post(msctUri) {
+                contentType(ContentType("application", "text"))
+                setBody(uri)
+            }.body<String>()
+
+            if (response.startsWith("\"") && response.endsWith("\"")) {
+                response = response.removePrefix("\"").removeSuffix("\"")
+            }
+            if (response.contains("\\\"")) {
+                response = response.replace("\\\"", "\"")
+            }
+            response
+        }
+
+        val unvalidatedRequest = UnvalidatedRequest.JwtSecured.PassByValue("", jwt)
+        return httpKtorHttpClientFactory().use { httpClient ->
+            with(httpClient) {
+                resolveRequestUri(unvalidatedRequest)
+            }
+        }
+    }
 
     private suspend fun HttpClient.resolveRequestUri(uri: String): Resolution {
         val fetchedRequest =
@@ -236,44 +247,85 @@ internal class DefaultAuthorizationRequestResolver(
             } catch (e: AuthorizationRequestException) {
                 return Resolution.Invalid.nonDispatchable(e.error)
             }
+        return this.resolveRequestUri(fetchedRequest)
+    }
 
+    private suspend fun HttpClient.resolveRequestUri(unvalidatedRequest: UnvalidatedRequest): Resolution {
+        val fetchedRequest =
+            try {
+                fetchRequest(unvalidatedRequest)
+            } catch (e: AuthorizationRequestException) {
+                return Resolution.Invalid.nonDispatchable(e.error)
+            }
+        return this.resolveRequestUri(fetchedRequest)
+    }
+
+    private suspend fun HttpClient.resolveRequestUri(fetchedRequest: FetchedRequest): Resolution {
         val authenticatedRequest =
             try {
                 authenticateRequest(fetchedRequest)
             } catch (e: AuthorizationRequestException) {
                 val dispatchDetails =
                     when (siopOpenId4VPConfig.errorDispatchPolicy) {
-                        ErrorDispatchPolicy.AllClients -> dispatchDetailsOrNull(fetchedRequest, siopOpenId4VPConfig)
+                        ErrorDispatchPolicy.AllClients -> dispatchDetailsOrNull(fetchedRequest)
                         ErrorDispatchPolicy.OnlyAuthenticatedClients -> null
                     }
                 return Resolution.Invalid(e.error, dispatchDetails)
             }
 
-        val resolved =
+        val validatedRequestObject =
             try {
                 validateRequestObject(authenticatedRequest)
             } catch (e: AuthorizationRequestException) {
-                val dispatchDetails = dispatchDetailsOrNull(authenticatedRequest.requestObject, siopOpenId4VPConfig)
+                val dispatchDetails = dispatchDetailsOrNull(authenticatedRequest.requestObject)
+                return Resolution.Invalid(e.error, dispatchDetails)
+            }
+
+        val clientMetaData =
+            try {
+                resolveClientMetaData(validatedRequestObject)
+            } catch (e: AuthorizationRequestException) {
+                val dispatchDetails = dispatchDetailsOrNull(validatedRequestObject, null, siopOpenId4VPConfig)
+                return Resolution.Invalid(e.error, dispatchDetails)
+            }
+
+        val resolved =
+            try {
+                resolveRequestObject(validatedRequestObject, clientMetaData)
+            } catch (e: AuthorizationRequestException) {
+                val dispatchDetails = dispatchDetailsOrNull(validatedRequestObject, clientMetaData, siopOpenId4VPConfig)
                 return Resolution.Invalid(e.error, dispatchDetails)
             }
 
         return Resolution.Success(resolved)
     }
 
-    private fun validateRequestObject(authenticatedRequest: AuthenticatedRequest): ResolvedRequestObject {
-        val requestValidator = RequestObjectValidator(siopOpenId4VPConfig)
-        return requestValidator.validateRequestObject(authenticatedRequest)
+    private suspend fun HttpClient.fetchRequest(uri: String): FetchedRequest {
+        val unvalidatedRequest = UnvalidatedRequest.make(uri).getOrThrow()
+        return this.fetchRequest(unvalidatedRequest)
     }
 
-    private suspend fun HttpClient.fetchRequest(uri: String): ReceivedRequest {
-        val unvalidatedRequest = UnvalidatedRequest.make(uri).getOrThrow()
+    private suspend fun HttpClient.fetchRequest(unvalidatedRequest: UnvalidatedRequest): FetchedRequest {
         val requestFetcher = RequestFetcher(this, siopOpenId4VPConfig)
         return requestFetcher.fetchRequest(unvalidatedRequest)
     }
 
-    private suspend fun HttpClient.authenticateRequest(receivedRequest: ReceivedRequest): AuthenticatedRequest {
+    private suspend fun HttpClient.authenticateRequest(fetchedRequest: FetchedRequest): AuthenticatedRequest {
         val requestAuthenticator = RequestAuthenticator(siopOpenId4VPConfig, this)
-        return requestAuthenticator.authenticate(receivedRequest)
+        return requestAuthenticator.authenticate(fetchedRequest)
+    }
+
+    private suspend fun resolveClientMetaData(validated: ValidatedRequestObject): ValidatedClientMetaData? =
+        validated.clientMetaData?.let { unvalidated ->
+            ClientMetaDataValidator.validateClientMetaData(unvalidated, validated.responseMode)
+        }
+
+    private suspend fun HttpClient.resolveRequestObject(
+        validatedRequestObject: ValidatedRequestObject,
+        clientMetaData: ValidatedClientMetaData?,
+    ): ResolvedRequestObject {
+        val requestObjectResolver = RequestObjectResolver(siopOpenId4VPConfig, this)
+        return requestObjectResolver.resolveRequestObject(validatedRequestObject, clientMetaData)
     }
 }
 
@@ -281,12 +333,11 @@ internal class DefaultAuthorizationRequestResolver(
  * Creates an invalid resolution for errors that manifested while trying to authenticate a Client.
  */
 private fun dispatchDetailsOrNull(
-    fetchedRequest: ReceivedRequest,
-    siopOpenId4VPConfig: SiopOpenId4VPConfig,
+    fetchedRequest: FetchedRequest,
 ): ErrorDispatchDetails? =
     when (fetchedRequest) {
-        is ReceivedRequest.Signed -> dispatchDetailsOrNull(fetchedRequest.jwsJson, siopOpenId4VPConfig)
-        is ReceivedRequest.Unsigned -> dispatchDetailsOrNull(fetchedRequest.requestObject, siopOpenId4VPConfig)
+        is FetchedRequest.JwtSecured -> fetchedRequest.jwt.jwtClaimsSet.dispatchDetailsOrNull()
+        is FetchedRequest.Plain -> dispatchDetailsOrNull(fetchedRequest.requestObject)
     }
 
 /**
@@ -294,55 +345,51 @@ private fun dispatchDetailsOrNull(
  * trying to resolve the Authorization Request.
  *
  * Such errors are dispatchable when:
- * * the response mode does not require encryption
- * * the response mode requires encryption, and we have resolved Client metadata that contains encryption parameters compatible with
+ * * the response mode does not require JARM
+ * * the response mode requires JARM and we have resolved Client metadata that contain JARM parameters compatible with
  * the configuration of the Wallet
  */
 private fun dispatchDetailsOrNull(
-    unvalidatedRequest: UnvalidatedRequestObject,
+    validatedRequestObject: ValidatedRequestObject,
+    clientMetaData: ValidatedClientMetaData?,
     siopOpenId4VPConfig: SiopOpenId4VPConfig,
 ): ErrorDispatchDetails? {
-    return unvalidatedRequest.responseMode()?.let { responseMode ->
-        val responseEncryptionSpecification =
-            unvalidatedRequest.responseEncryptionSpecification(siopOpenId4VPConfig, responseMode)
-        ErrorDispatchDetails(
-            responseMode = responseMode,
-            nonce = unvalidatedRequest.nonce,
-            state = unvalidatedRequest.state,
-            clientId = unvalidatedRequest.clientId?.let { VerifierId.parse(it).getOrNull() },
-            responseEncryptionSpecification = responseEncryptionSpecification.getOrNull(),
-        )
+    val jarmRequirement by lazy {
+        clientMetaData?.let {
+            runCatching { siopOpenId4VPConfig.jarmRequirement(it) }.getOrNull()
+        }
     }
-}
-
-private fun UnvalidatedRequestObject.responseEncryptionSpecification(
-    siopOpenId4VPConfig: SiopOpenId4VPConfig,
-    responseMode: ResponseMode,
-): Result<ResponseEncryptionSpecification?> = runCatchingCancellable {
-    clientMetaData?.let {
-        val decodeFromJsonElement = jsonSupport.decodeFromJsonElement<UnvalidatedClientMetaData>(clientMetaData)
-        val validatedClientMetadata = decodeFromJsonElement.let {
-            ClientMetaDataValidator.validateClientMetaData(
-                it,
-                responseMode,
-                null,
-                siopOpenId4VPConfig.responseEncryptionConfiguration,
-                siopOpenId4VPConfig.vpConfiguration.vpFormatsSupported,
+    val responseMode = validatedRequestObject.responseMode
+    return if (responseMode.isJarm()) {
+        jarmRequirement?.let {
+            ErrorDispatchDetails(
+                responseMode = responseMode,
+                nonce = validatedRequestObject.nonce,
+                state = validatedRequestObject.state,
+                clientId = validatedRequestObject.client.clientId,
+                jarmRequirement = it,
             )
         }
-        validatedClientMetadata.responseEncryptionSpecification
+    } else {
+        ErrorDispatchDetails(
+            responseMode = responseMode,
+            nonce = validatedRequestObject.nonce,
+            state = validatedRequestObject.state,
+            clientId = validatedRequestObject.client.clientId,
+            jarmRequirement = null,
+        )
     }
 }
 
 private fun UnvalidatedRequestObject.responseMode(): ResponseMode? {
     fun UnvalidatedRequestObject.responseUri(): URL? =
         responseUri?.let {
-            runCatchingCancellable { URL(it) }.getOrNull()
+            runCatching { URL(it) }.getOrNull()
         }
 
     fun UnvalidatedRequestObject.redirectUri(): URI? =
         redirectUri?.let {
-            runCatchingCancellable { URI.create(it) }.getOrNull()
+            runCatching { URI.create(it) }.getOrNull()
         }
 
     return when (responseMode) {
@@ -356,15 +403,56 @@ private fun UnvalidatedRequestObject.responseMode(): ResponseMode? {
     }
 }
 
-private fun dispatchDetailsOrNull(
-    jwsJson: JwsJson,
-    siopOpenId4VPConfig: SiopOpenId4VPConfig,
-): ErrorDispatchDetails? =
-    runCatchingCancellable {
-        dispatchDetailsOrNull(
-            jwsJson.decodePayloadAs<UnvalidatedRequestObject>(),
-            siopOpenId4VPConfig,
+private fun dispatchDetailsOrNull(requestObject: UnvalidatedRequestObject): ErrorDispatchDetails? {
+    val responseMode = requestObject.responseMode()
+    return if (responseMode != null && !responseMode.isJarm()) {
+        ErrorDispatchDetails(
+            responseMode = responseMode,
+            nonce = requestObject.nonce,
+            state = requestObject.state,
+            clientId = requestObject.clientId?.let { VerifierId.parse(it).getOrNull() },
+            jarmRequirement = null,
         )
+    } else null
+}
+
+private val AuthenticatedClient.clientId: VerifierId
+    get() = when (this) {
+        is AuthenticatedClient.Attested -> VerifierId(ClientIdScheme.VERIFIER_ATTESTATION, clientId)
+        is AuthenticatedClient.DIDClient -> VerifierId(ClientIdScheme.DID, client.toString())
+        is AuthenticatedClient.Preregistered -> VerifierId(ClientIdScheme.PreRegistered, preregisteredClient.clientId)
+        is AuthenticatedClient.RedirectUri -> VerifierId(ClientIdScheme.RedirectUri, clientId.toString())
+        is AuthenticatedClient.X509SanDns -> VerifierId(ClientIdScheme.X509_SAN_DNS, clientId)
+        is AuthenticatedClient.X509SanUri -> VerifierId(ClientIdScheme.X509_SAN_URI, clientId.toString())
+    }
+
+private fun JWTClaimsSet.responseMode(): ResponseMode? =
+    runCatching {
+        fun JWTClaimsSet.responseUri(): URL? = getStringClaim(OpenId4VPSpec.RESPONSE_URI)?.let { URL(it) }
+        fun JWTClaimsSet.redirectUri(): URI? = getStringClaim("redirect_uri")?.let { URI.create(it) }
+
+        when (getStringClaim("response_mode")) {
+            "direct_post" -> responseUri()?.let { ResponseMode.DirectPost(it) }
+            "direct_post.jwt" -> responseUri()?.let { ResponseMode.DirectPostJwt(it) }
+            "query" -> redirectUri()?.let { ResponseMode.Query(it) }
+            "query.jwt" -> redirectUri()?.let { ResponseMode.QueryJwt(it) }
+            null, "fragment" -> redirectUri()?.let { ResponseMode.Fragment(it) }
+            "fragment.jwt" -> redirectUri()?.let { ResponseMode.FragmentJwt(it) }
+            else -> null
+        }
     }.getOrNull()
 
-private fun URI.toKtorUrl(): Url = URLBuilder().takeFrom(this.toString()).build()
+private fun JWTClaimsSet.dispatchDetailsOrNull(): ErrorDispatchDetails? =
+    runCatching {
+        responseMode()
+            ?.takeIf { !it.isJarm() }
+            ?.let { responseMode ->
+                ErrorDispatchDetails(
+                    responseMode = responseMode,
+                    nonce = getStringClaim("nonce"),
+                    state = getStringClaim("state"),
+                    clientId = getStringClaim("client_id")?.let { VerifierId.parse(it).getOrNull() },
+                    jarmRequirement = null,
+                )
+            }
+    }.getOrNull()

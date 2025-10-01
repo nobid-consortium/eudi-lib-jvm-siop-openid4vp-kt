@@ -25,6 +25,7 @@ import com.nimbusds.jose.jwk.gen.ECKeyGenerator
 import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.SignedJWT
 import eu.europa.ec.eudi.openid4vp.*
+import io.ktor.client.*
 import io.ktor.client.engine.mock.*
 import io.ktor.client.request.*
 import io.ktor.client.request.forms.*
@@ -52,7 +53,7 @@ internal class RequestFetcherTest {
             assertNull(encryptionKey)
             respondBadRequest()
         }
-        val client = createHttpClient(httpEngine = engine)
+        val client = HttpClient(engine = engine)
 
         val fetcher = RequestFetcher(client, config)
         val request = UnvalidatedRequest.JwtSecured.PassByReference(
@@ -86,7 +87,7 @@ internal class RequestFetcherTest {
                 headers = headersOf(HttpHeaders.ContentType to listOf("application/oauth-authz-req+jwt")),
             )
         }
-        val client = createHttpClient(httpEngine = engine)
+        val client = HttpClient(engine = engine)
 
         val fetcher = RequestFetcher(client, config)
         val request = UnvalidatedRequest.JwtSecured.PassByReference(
@@ -95,8 +96,8 @@ internal class RequestFetcherTest {
             requestURIMethod = RequestUriMethod.POST,
         )
 
-        val receivedRequest = assertIs<ReceivedRequest.Signed>(fetcher.fetchRequest(request))
-        assertEquals(signedRequest.serialize(), receivedRequest.toSignedJwts()[0].serialize())
+        val fetchedRequest = assertIs<FetchedRequest.JwtSecured>(fetcher.fetchRequest(request))
+        assertEquals(signedRequest.serialize(), fetchedRequest.jwt.serialize())
     }
 
     @Test
@@ -128,7 +129,7 @@ internal class RequestFetcherTest {
                     headers = headersOf(HttpHeaders.ContentType to listOf("application/oauth-authz-req+jwt")),
                 )
             }
-        val client = createHttpClient(httpEngine = engine)
+        val client = HttpClient(engine = engine)
 
         val fetcher = RequestFetcher(client, config)
         val request = UnvalidatedRequest.JwtSecured.PassByReference(
@@ -171,7 +172,7 @@ internal class RequestFetcherTest {
                     headers = headersOf(HttpHeaders.ContentType to listOf("application/oauth-authz-req+jwt")),
                 )
             }
-        val client = createHttpClient(httpEngine = engine)
+        val client = HttpClient(engine = engine)
 
         val fetcher = RequestFetcher(client, config)
         val request = UnvalidatedRequest.JwtSecured.PassByReference(
@@ -180,8 +181,8 @@ internal class RequestFetcherTest {
             requestURIMethod = RequestUriMethod.POST,
         )
 
-        val receivedRequest = assertIs<ReceivedRequest.Signed>(fetcher.fetchRequest(request))
-        assertEquals(signedRequest.serialize(), receivedRequest.toSignedJwts()[0].serialize())
+        val fetchedRequest = assertIs<FetchedRequest.JwtSecured>(fetcher.fetchRequest(request))
+        assertEquals(signedRequest.serialize(), fetchedRequest.jwt.serialize())
     }
 }
 
@@ -196,15 +197,9 @@ private fun config(clientId: String, jarEncryptionRequirement: EncryptionRequire
             ),
         ),
         vpConfiguration = VPConfiguration(
-            vpFormatsSupported = VpFormatsSupported(
-                VpFormatsSupported.SdJwtVc.HAIP,
-                VpFormatsSupported.MsoMdoc(
-                    issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                    deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                ),
-            ),
+            vpFormats = VpFormats(VpFormat.SdJwtVc.ES256, VpFormat.MsoMdoc.ES256),
         ),
-        supportedClientIdPrefixes = listOf(SupportedClientIdPrefix.Preregistered(PreregisteredClient(clientId, clientId))),
+        supportedClientIdSchemes = listOf(SupportedClientIdScheme.Preregistered(PreregisteredClient(clientId, clientId))),
     )
 
 private fun createSignedRequestObject(clientId: String, walletNonce: String): SignedJWT =

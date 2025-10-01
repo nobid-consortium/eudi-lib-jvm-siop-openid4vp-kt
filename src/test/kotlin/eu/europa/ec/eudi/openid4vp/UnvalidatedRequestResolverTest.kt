@@ -29,29 +29,25 @@ import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
 import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.SignedJWT
 import com.nimbusds.oauth2.sdk.id.State
-import eu.europa.ec.eudi.openid4vp.dcql.DCQL
-import eu.europa.ec.eudi.openid4vp.dcql.QueryId
 import eu.europa.ec.eudi.openid4vp.internal.base64UrlNoPadding
 import eu.europa.ec.eudi.openid4vp.internal.jsonSupport
 import eu.europa.ec.eudi.openid4vp.internal.request.DefaultAuthorizationRequestResolver
 import eu.europa.ec.eudi.openid4vp.internal.request.UnvalidatedClientMetaData
-import io.ktor.client.*
-import io.ktor.client.plugins.contentnegotiation.*
-import io.ktor.serialization.kotlinx.json.*
+import eu.europa.ec.eudi.openid4vp.internal.request.VpFormatsTO
+import eu.europa.ec.eudi.prex.PresentationDefinition
+import eu.europa.ec.eudi.prex.PresentationExchange
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.MissingFieldException
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import org.apache.http.NameValuePair
 import org.apache.http.client.utils.URIBuilder
 import org.apache.http.message.BasicNameValuePair
-import org.junit.jupiter.api.AfterAll
-import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
-import org.junit.jupiter.api.TestInstance
 import java.io.InputStream
 import java.net.URLEncoder
 import java.security.KeyStore
@@ -59,39 +55,24 @@ import java.security.cert.X509Certificate
 import java.time.Clock
 import java.util.*
 import kotlin.test.*
-import kotlin.test.Test
-import kotlin.test.assertNotNull
 
-@TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class UnvalidatedRequestResolverTest {
 
     private val json: Json by lazy { Json { ignoreUnknownKeys = true } }
 
-    private lateinit var httpClient: HttpClient
-
-    @BeforeAll
-    fun setup() {
-        httpClient = HttpClient {
-            install(ContentNegotiation) {
-                json(json)
-            }
-            expectSuccess = true
-        }
-    }
-
-    @AfterAll
-    fun teardown() {
-        httpClient.close()
-    }
-
-    private fun resolver() = DefaultAuthorizationRequestResolver(walletConfig, httpClient)
+    private val pd = readFileAsText("presentation-definition/basic_example.json")
+        .replace("\r\n", "")
+        .replace("\r", "")
+        .replace("\n", "")
+        .replace("  ", "")
+        .also { URLEncoder.encode(it, "UTF-8") }
 
     private val dcqlQuery = readFileAsText("dcql/basic_example.json")
         .replace("\r\n", "")
         .replace("\r", "")
         .replace("\n", "")
         .replace("  ", "")
-        .let { URLEncoder.encode(it, "UTF-8") }
+        .also { URLEncoder.encode(it, "UTF-8") }
 
     private val signingKey = RSAKeyGenerator(2048)
         .keyUse(KeyUse.SIGNATURE) // indicate the intended use of the key (optional)
@@ -116,10 +97,9 @@ class UnvalidatedRequestResolverTest {
     private val vpFormatsJO = Json.parseToJsonElement(
         """ { 
                "mso_mdoc": {
-                 "issuerauth_alg_values": [-7, -9],
-                 "deviceauth_alg_values": [-7, -9]
+                 "alg": ["ES256"]
                },
-               "dc+sd-jwt": {
+               "vc+sd-jwt": {
                    "sd-jwt_alg_values": ["ES256"],
                    "kb-jwt_alg_values": ["ES256"]
                }
@@ -128,8 +108,8 @@ class UnvalidatedRequestResolverTest {
     ).jsonObject
 
     private val walletConfig = SiopOpenId4VPConfig(
-        supportedClientIdPrefixes = listOf(
-            SupportedClientIdPrefix.Preregistered(
+        supportedClientIdSchemes = listOf(
+            SupportedClientIdScheme.Preregistered(
                 PreregisteredClient(
                     clientId = "Verifier",
                     legalName = "Verifier",
@@ -140,34 +120,23 @@ class UnvalidatedRequestResolverTest {
                     ),
                 ),
             ),
-            SupportedClientIdPrefix.RedirectUri,
-            SupportedClientIdPrefix.X509SanDns(::validateChain),
-            SupportedClientIdPrefix.X509Hash(::validateChain),
+            SupportedClientIdScheme.X509SanDns(::validateChain),
+            SupportedClientIdScheme.X509SanUri(::validateChain),
+            SupportedClientIdScheme.RedirectUri,
         ),
         jarConfiguration = JarConfiguration(
             supportedAlgorithms = listOf(JWSAlgorithm.RS256),
         ),
         vpConfiguration = VPConfiguration(
-            vpFormatsSupported = VpFormatsSupported(
-                VpFormatsSupported.SdJwtVc(
-                    sdJwtAlgorithms = listOf(
-                        JWSAlgorithm.ES512,
-                        JWSAlgorithm.ES256,
-                        JWSAlgorithm.RS256,
-                    ),
-                    kbJwtAlgorithms = listOf(
-                        JWSAlgorithm.ES512,
-                        JWSAlgorithm.ES256,
-                        JWSAlgorithm.RS256,
-                    ),
+            vpFormats = VpFormats(
+                VpFormat.SdJwtVc(
+                    listOf(JWSAlgorithm.ES512, JWSAlgorithm.ES256, JWSAlgorithm.RS256),
+                    listOf(JWSAlgorithm.ES512, JWSAlgorithm.ES256, JWSAlgorithm.RS256),
                 ),
-                VpFormatsSupported.MsoMdoc(
-                    issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                    deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                ),
+                VpFormat.MsoMdoc.ES256,
             ),
             supportedTransactionDataTypes = listOf(
-                SupportedTransactionDataType.SdJwtVc(
+                SupportedTransactionDataType(
                     TransactionDataType("basic-transaction-data"),
                     setOf(HashAlgorithm.SHA_256, HashAlgorithm("sha-384")),
                 ),
@@ -176,11 +145,13 @@ class UnvalidatedRequestResolverTest {
         clock = Clock.systemDefaultZone(),
     )
 
+    private val resolver = DefaultAuthorizationRequestResolver(walletConfig, DefaultHttpClientFactory)
+
     private val clientMetadataJwksInline =
         """ {
              "jwks": $jwkSetJO,              
              "subject_syntax_types_supported": [ "urn:ietf:params:oauth:jwk-thumbprint", "did:example", "did:key" ],
-             "vp_formats_supported": $vpFormatsJO
+             "vp_formats": $vpFormatsJO
             } 
         """.trimIndent().let {
             URLEncoder.encode(it, "UTF-8")
@@ -189,7 +160,7 @@ class UnvalidatedRequestResolverTest {
     private val clientMetadataJwksInlineNoSubjectSyntaxTypes =
         """ {
              "jwks": $jwkSetJO,
-             "vp_formats_supported": $vpFormatsJO
+             "vp_formats": $vpFormatsJO
             } 
         """.trimIndent().let {
             URLEncoder.encode(it, "UTF-8")
@@ -209,10 +180,31 @@ class UnvalidatedRequestResolverTest {
                     "&redirect_uri=https%3A%2F%2Fclient.example.org%2Fcb" +
                     "&nonce=n-0S6_WzA2Mj" +
                     (state?.let { "&state=$it" } ?: "") +
+                    "&presentation_definition=$pd" +
+                    "&client_metadata=$clientMetadataJwksInlineNoSubjectSyntaxTypes"
+
+            val resolution = resolver.resolveRequestUri(authRequest)
+            resolution.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
+        }
+
+        test(genState())
+        test()
+    }
+
+    @Test
+    fun `vp token auth request with DCQL query`() = runTest {
+        suspend fun test(state: String? = null) {
+            val authRequest =
+                "https://client.example.org/universal-link?" +
+                    "response_type=vp_token" +
+                    "&client_id=redirect_uri%3Ahttps%3A%2F%2Fclient.example.org%2Fcb" +
+                    "&redirect_uri=https%3A%2F%2Fclient.example.org%2Fcb" +
+                    "&nonce=n-0S6_WzA2Mj" +
+                    (state?.let { "&state=$it" } ?: "") +
                     "&dcql_query=$dcqlQuery" +
                     "&client_metadata=$clientMetadataJwksInlineNoSubjectSyntaxTypes"
 
-            val resolution = resolver().resolveRequestUri(authRequest)
+            val resolution = resolver.resolveRequestUri(authRequest)
             resolution.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
         }
 
@@ -233,7 +225,7 @@ class UnvalidatedRequestResolverTest {
                     "&scope=openid" +
                     "&client_metadata=$clientMetadataJwksInline"
 
-            val resolution = resolver().resolveRequestUri(authRequest)
+            val resolution = resolver.resolveRequestUri(authRequest)
 
             resolution.validateSuccess<ResolvedRequestObject.SiopAuthentication>()
         }
@@ -253,10 +245,10 @@ class UnvalidatedRequestResolverTest {
                     "&nonce=n-0S6_WzA2Mj" +
                     "&scope=openid" +
                     (state?.let { "&state=$it" } ?: "") +
-                    "&dcql_query=$dcqlQuery" +
+                    "&presentation_definition=$pd" +
                     "&client_metadata=$clientMetadataJwksInline"
 
-            val resolution = resolver().resolveRequestUri(authRequest)
+            val resolution = resolver.resolveRequestUri(authRequest)
 
             resolution.validateSuccess<ResolvedRequestObject.SiopOpenId4VPAuthentication>()
         }
@@ -266,7 +258,7 @@ class UnvalidatedRequestResolverTest {
     }
 
     @Test
-    fun `if response_mode does not require encryption, related client_metadata are not mandatory to be provided`() = runTest {
+    fun `if response_mode is not JARM related client_metadata are not mandatory to be provided`() = runTest {
         suspend fun test(state: String? = null) {
             val authRequest =
                 "https://client.example.org/universal-link?" +
@@ -276,9 +268,9 @@ class UnvalidatedRequestResolverTest {
                     "&response_uri=https%3A%2F%2Fclient.example.org%2Fcb" +
                     "&nonce=n-0S6_WzA2Mj" +
                     (state?.let { "&state=$it" } ?: "") +
-                    "&dcql_query=$dcqlQuery"
+                    "&presentation_definition=$pd"
 
-            val resolution = resolver().resolveRequestUri(authRequest)
+            val resolution = resolver.resolveRequestUri(authRequest)
 
             resolution.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
         }
@@ -288,8 +280,8 @@ class UnvalidatedRequestResolverTest {
     }
 
     @Test
-    fun `JAR auth request, request passed as JWT, verified with pre-registered client prefix`() = runBlocking {
-        suspend fun test(typ: JOSEObjectType? = null, assertions: (Resolution) -> Unit) {
+    fun `JAR auth request, request passed as JWT, verified with pre-registered client scheme`() = runBlocking {
+        suspend fun test(typ: JOSEObjectType? = null) {
             val jwkSet = JWKSet(signingKey)
             val unvalidatedClientMetaData = UnvalidatedClientMetaData(
                 jwks = Json.parseToJsonElement(jwkSet.toPublicJWKSet().toString()).jsonObject,
@@ -298,12 +290,8 @@ class UnvalidatedRequestResolverTest {
                     "did:example",
                     "did:key",
                 ),
-                vpFormatsSupported = VpFormatsSupported(
-                    msoMdoc =
-                        VpFormatsSupported.MsoMdoc(
-                            issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                            deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                        ),
+                vpFormats = VpFormatsTO.make(
+                    VpFormats(msoMdoc = VpFormat.MsoMdoc.ES256),
                 ),
             )
             val jwtClaimsSet = jwtClaimsSet(
@@ -318,25 +306,20 @@ class UnvalidatedRequestResolverTest {
              http://localhost:8080/public_url?client_id=Verifier&request=$signedJwt
                 """.trimIndent()
 
-            val resolution = resolver().resolveRequestUri(authRequest)
-            assertions(resolution)
+            val resolution = resolver.resolveRequestUri(authRequest)
+
+            resolution.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
         }
 
-        test(JOSEObjectType(OpenId4VPSpec.AUTHORIZATION_REQUEST_OBJECT_TYPE)) {
-            it.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
-        }
-
-        listOf(null, JOSEObjectType(""), JOSEObjectType("jwt"))
-            .forEach { type ->
-                test(type) {
-                    it.validateInvalid<RequestValidationError.InvalidJarJwt>()
-                }
-            }
+        test()
+        test(JOSEObjectType(""))
+        test(JOSEObjectType("oauth-authz-req+jwt"))
+        test(JOSEObjectType("jwt"))
     }
 
     @Test
-    fun `JAR auth request, request passed as JWT, verified with x509_san_dns prefix`() = runTest {
-        suspend fun test(typ: JOSEObjectType? = null, assertions: (Resolution) -> Unit) {
+    fun `JAR auth request, request passed as JWT, verified with x509_san_dns scheme`() = runTest {
+        suspend fun test(typ: JOSEObjectType? = null) {
             val keyStore = KeyStore.getInstance("JKS")
             keyStore.load(
                 load("certificates/certificates.jks"),
@@ -353,44 +336,34 @@ class UnvalidatedRequestResolverTest {
                         "did:example",
                         "did:key",
                     ),
-                    vpFormatsSupported = VpFormatsSupported(
-                        msoMdoc =
-                            VpFormatsSupported.MsoMdoc(
-                                issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                                deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                            ),
+                    vpFormats = VpFormatsTO.make(
+                        VpFormats(msoMdoc = VpFormat.MsoMdoc.ES256),
                     ),
                 ),
             )
             val signedJwt = createSignedRequestJwt(keyStore, jwtClaimsSet, typ)
             val authRequest = "http://localhost:8080/public_url?client_id=$clientId&request=$signedJwt"
 
-            val resolution = resolver().resolveRequestUri(authRequest)
-            assertions(resolution)
+            val resolution = resolver.resolveRequestUri(authRequest)
+            resolution.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
         }
 
-        test(JOSEObjectType(OpenId4VPSpec.AUTHORIZATION_REQUEST_OBJECT_TYPE)) {
-            it.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
-        }
-
-        listOf(null, JOSEObjectType(""), JOSEObjectType("jwt"))
-            .forEach { type ->
-                test(type) {
-                    it.validateInvalid<RequestValidationError.InvalidJarJwt>()
-                }
-            }
+        test()
+        test(JOSEObjectType(""))
+        test(JOSEObjectType("oauth-authz-req+jwt"))
+        test(JOSEObjectType("jwt"))
     }
 
     @Test
-    fun `JAR auth request, request passed as JWT, verified with x509_hash prefix`() = runTest {
-        suspend fun test(typ: JOSEObjectType? = null, assertions: (Resolution) -> Unit) {
+    fun `JAR auth request, request passed as JWT, verified with x509_san_uri scheme`() = runTest {
+        suspend fun test(typ: JOSEObjectType? = null) {
             val keyStore = KeyStore.getInstance("JKS")
             keyStore.load(
                 load("certificates/certificates.jks"),
                 "12345".toCharArray(),
 
             )
-            val clientId = "x509_hash:0Wuix-gyx7KGtmfxusspetyYsnjThtGOpI15s5QVPZQ"
+            val clientId = "x509_san_uri:https://verifier.example.gr"
             val clientIdEncoded = URLEncoder.encode(clientId, "UTF-8")
             val jwtClaimsSet = jwtClaimsSet(
                 clientId,
@@ -402,32 +375,22 @@ class UnvalidatedRequestResolverTest {
                         "did:example",
                         "did:key",
                     ),
-                    vpFormatsSupported = VpFormatsSupported(
-                        msoMdoc =
-                            VpFormatsSupported.MsoMdoc(
-                                issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                                deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                            ),
+                    vpFormats = VpFormatsTO.make(
+                        VpFormats(msoMdoc = VpFormat.MsoMdoc.ES256),
                     ),
                 ),
             )
             val signedJwt = createSignedRequestJwt(keyStore, jwtClaimsSet, typ)
             val authRequest = "http://localhost:8080/public_url?client_id=$clientIdEncoded&request=$signedJwt"
 
-            val resolution = resolver().resolveRequestUri(authRequest)
-            assertions(resolution)
+            val resolution = resolver.resolveRequestUri(authRequest)
+            resolution.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
         }
 
-        test(JOSEObjectType(OpenId4VPSpec.AUTHORIZATION_REQUEST_OBJECT_TYPE)) {
-            it.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
-        }
-
-        listOf(null, JOSEObjectType(""), JOSEObjectType("jwt"))
-            .forEach { type ->
-                test(type) {
-                    it.validateInvalid<RequestValidationError.InvalidJarJwt>()
-                }
-            }
+        test()
+        test(JOSEObjectType(""))
+        test(JOSEObjectType("oauth-authz-req+jwt"))
+        test(JOSEObjectType("jwt"))
     }
 
     @Test
@@ -446,11 +409,11 @@ class UnvalidatedRequestResolverTest {
                 "&client_id=redirect_uri%3Ahttps%3A%2F%2Fclient.example.org%2Fcb" +
                 "&redirect_uri=https%3A%2F%2Fclient.example.org%2Fcb" +
                 "&nonce=n-0S6_WzA2Mj" +
-                "&dcql_query=$dcqlQuery" +
+                "&presentation_definition=$pd" +
                 "&client_metadata=$clientMetadataNoVpFormats"
 
         assertFailsWith<MissingFieldException> {
-            resolver().resolveRequestUri(authRequest)
+            resolver.resolveRequestUri(authRequest)
         }
     }
 
@@ -459,8 +422,8 @@ class UnvalidatedRequestResolverTest {
         val clientMetadata =
             """ {
                  "jwks": $jwkSetJO,
-                 "vp_formats_supported": {
-                     "dc+sd-jwt": {
+                 "vp_formats": {
+                     "vc+sd-jwt": {
                          "sd-jwt_alg_values": ["ES384"],
                          "kb-jwt_alg_values": ["ES384"]
                      }
@@ -476,51 +439,11 @@ class UnvalidatedRequestResolverTest {
                 "&client_id=redirect_uri%3Ahttps%3A%2F%2Fclient.example.org%2Fcb" +
                 "&redirect_uri=https%3A%2F%2Fclient.example.org%2Fcb" +
                 "&nonce=n-0S6_WzA2Mj" +
-                "&dcql_query=$dcqlQuery" +
+                "&presentation_definition=$pd" +
                 "&client_metadata=$clientMetadata"
 
-        val resolution = resolver().resolveRequestUri(authRequest)
+        val resolution = resolver.resolveRequestUri(authRequest)
         resolution.validateInvalid<ResolutionError.ClientVpFormatsNotSupportedFromWallet>()
-    }
-
-    @Test
-    fun `if no common ground between wallet and verifier on non query requested vp_formats resolution succeeds`() = runTest {
-        val clientMetadata =
-            """ {
-                 "jwks": $jwkSetJO,
-                 "vp_formats_supported": {
-                     "dc+sd-jwt": {
-                         "sd-jwt_alg_values": ["ES512"],
-                         "kb-jwt_alg_values": ["ES512"]
-                     },
-                     "mso_mdoc": {
-                         "issuerauth_alg_values": [-49, -264],
-                         "deviceauth_alg_values": [-49, -264]
-                     }
-                 }    
-               }
-            """.trimIndent().let {
-                URLEncoder.encode(it, "UTF-8")
-            }
-
-        val authRequest =
-            "https://client.example.org/universal-link?" +
-                "response_type=vp_token" +
-                "&client_id=redirect_uri%3Ahttps%3A%2F%2Fclient.example.org%2Fcb" +
-                "&redirect_uri=https%3A%2F%2Fclient.example.org%2Fcb" +
-                "&nonce=n-0S6_WzA2Mj" +
-                "&dcql_query=$dcqlQuery" +
-                "&client_metadata=$clientMetadata"
-
-        val resolution = resolver().resolveRequestUri(authRequest)
-        with(resolution.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()) {
-            with(assertNotNull(vpFormatsSupported)) {
-                assertNotNull(sdJwtVc)
-                assertEquals(listOf(JWSAlgorithm.ES512), sdJwtVc.sdJwtAlgorithms)
-                assertEquals(listOf(JWSAlgorithm.ES512), sdJwtVc.kbJwtAlgorithms)
-                assertNull(msoMdoc)
-            }
-        }
     }
 
     @Test
@@ -531,21 +454,21 @@ class UnvalidatedRequestResolverTest {
                 "&client_id=redirect_uri%3Ahttps%3A%2F%2Fclient.example.org%2Fcb" +
                 "&redirect_uri=https%3A%2F%2Fclient.example.org%2Fcb" +
                 "&nonce=n-0S6_WzA2Mj" +
-                "&dcql_query=$dcqlQuery"
+                "&presentation_definition=$pd"
 
-        val resolution = resolver().resolveRequestUri(authRequest)
+        val resolution = resolver.resolveRequestUri(authRequest)
         val request = resolution.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
 
-        assertNull(request.vpFormatsSupported)
+        assertNull(request.vpFormats)
     }
 
     @Test
-    fun `common ground on dc+sd-jwt vp_format includes only common algorithms`() = runTest {
+    fun `common ground on vc+sd-jwt vp_format includes only common algorithms`() = runTest {
         val clientMetadata =
             """ {
                  "jwks": $jwkSetJO,
-                 "vp_formats_supported": {
-                     "dc+sd-jwt": {
+                 "vp_formats": {
+                     "vc+sd-jwt": {
                          "sd-jwt_alg_values": ["RS256", "ES512", "ES256", "ES384"],
                          "kb-jwt_alg_values": ["RS256", "ES512", "ES384"]
                      }
@@ -561,71 +484,22 @@ class UnvalidatedRequestResolverTest {
                 "&client_id=redirect_uri%3Ahttps%3A%2F%2Fclient.example.org%2Fcb" +
                 "&redirect_uri=https%3A%2F%2Fclient.example.org%2Fcb" +
                 "&nonce=n-0S6_WzA2Mj" +
-                "&dcql_query=$dcqlQuery" +
+                "&presentation_definition=$pd" +
                 "&client_metadata=$clientMetadata"
 
-        val resolution = resolver().resolveRequestUri(authRequest)
+        val resolution = resolver.resolveRequestUri(authRequest)
         val request = resolution.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
-        val formats = request.vpFormatsSupported
+        val formats = request.vpFormats
         val sdJwtFormat = assertNotNull(formats?.sdJwtVc)
 
-        assertNotNull(sdJwtFormat.kbJwtAlgorithms)
         assertTrue { sdJwtFormat.kbJwtAlgorithms.size == 2 }
         assertTrue { sdJwtFormat.kbJwtAlgorithms.contains(JWSAlgorithm.ES512) }
         assertTrue { sdJwtFormat.kbJwtAlgorithms.contains(JWSAlgorithm.RS256) }
 
-        assertNotNull(sdJwtFormat.sdJwtAlgorithms)
         assertTrue { sdJwtFormat.sdJwtAlgorithms.size == 3 }
         assertTrue { sdJwtFormat.sdJwtAlgorithms.contains(JWSAlgorithm.ES256) }
         assertTrue { sdJwtFormat.sdJwtAlgorithms.contains(JWSAlgorithm.ES512) }
         assertTrue { sdJwtFormat.sdJwtAlgorithms.contains(JWSAlgorithm.RS256) }
-    }
-
-    @Test
-    fun `common ground on msoMdoc vp_format includes only common algorithms`() = runTest {
-        val multipleCredentialsDcqlQuery = readFileAsText("dcql/eudi_msomdoc_pid_dcql_query.json")
-            .replace("\r\n", "")
-            .replace("\r", "")
-            .replace("\n", "")
-            .replace("  ", "")
-            .let { URLEncoder.encode(it, "UTF-8") }
-
-        val clientMetadata =
-            """ {
-                 "jwks": $jwkSetJO,
-                 "vp_formats_supported": {
-                     "mso_mdoc": {
-                         "issuerauth_alg_values": [-49, -7, -264],
-                         "deviceauth_alg_values": [-49, -7, -264]
-                     }
-                 }    
-               }
-            """.trimIndent().let {
-                URLEncoder.encode(it, "UTF-8")
-            }
-
-        val authRequest =
-            "https://client.example.org/universal-link?" +
-                "response_type=vp_token" +
-                "&client_id=redirect_uri%3Ahttps%3A%2F%2Fclient.example.org%2Fcb" +
-                "&redirect_uri=https%3A%2F%2Fclient.example.org%2Fcb" +
-                "&nonce=n-0S6_WzA2Mj" +
-                "&dcql_query=$multipleCredentialsDcqlQuery" +
-                "&client_metadata=$clientMetadata"
-
-        val resolution = resolver().resolveRequestUri(authRequest)
-        val request = resolution.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
-        val formats = request.vpFormatsSupported
-        assertNull(formats?.sdJwtVc)
-        val msoMdocFormat = assertNotNull(formats?.msoMdoc)
-
-        assertNotNull(msoMdocFormat.issuerAuthAlgorithms)
-        assertTrue { msoMdocFormat.issuerAuthAlgorithms.size == 1 }
-        assertTrue { msoMdocFormat.issuerAuthAlgorithms.contains(CoseAlgorithm(-7)) }
-
-        assertNotNull(msoMdocFormat.deviceAuthAlgorithms)
-        assertTrue { msoMdocFormat.issuerAuthAlgorithms.size == 1 }
-        assertTrue { msoMdocFormat.issuerAuthAlgorithms.contains(CoseAlgorithm(-7)) }
     }
 
     private fun createSignedRequestJwt(
@@ -683,7 +557,10 @@ class UnvalidatedRequestResolverTest {
         responseUri: String,
         clientMetadata: UnvalidatedClientMetaData,
     ): JWTClaimsSet {
-        val query = Json.decodeFromStream<DCQL>(load("dcql/eudi_msomdoc_pid_dcql_query.json"))
+        val presentationDefinition =
+            PresentationExchange.jsonParser.decodePresentationDefinition(load("request-object/eudi_pid_presentation_definition.json"))
+                .also { println(it) }
+                .fold(onSuccess = { it }, onFailure = { org.junit.jupiter.api.fail(it) })
 
         return with(JWTClaimsSet.Builder()) {
             audience("https://self-issued.me/v2")
@@ -693,7 +570,7 @@ class UnvalidatedRequestResolverTest {
             claim("response_type", "vp_token")
             claim("nonce", "nonce")
             claim("response_mode", "direct_post")
-            claim(OpenId4VPSpec.DCQL_QUERY, Jackson.toJsonObject(query))
+            claim("presentation_definition", Jackson.toJsonObject(presentationDefinition))
             claim("state", "638JwH0b2jrhGlAZQVa50KysVazkI-YpiFcLj2DLMalJpZK6XC22vAsPqXkpwAwXzfYpK-WLc3GhHYK8lbT6rw")
             claim("client_metadata", Jackson.toJsonObject(clientMetadata))
             build()
@@ -712,7 +589,7 @@ class UnvalidatedRequestResolverTest {
                     (state?.let { "&state=$it" } ?: "") +
                     "&client_metadata=$clientMetadataJwksInline"
 
-            val resolution = resolver().resolveRequestUri(authRequest)
+            val resolution = resolver.resolveRequestUri(authRequest)
 
             resolution.validateInvalid<RequestValidationError.UnsupportedResponseType>()
         }
@@ -733,7 +610,7 @@ class UnvalidatedRequestResolverTest {
                     (state?.let { "&state=$it" } ?: "") +
                     "&client_metadata=$clientMetadataJwksInline"
 
-            val resolution = resolver().resolveRequestUri(authRequest)
+            val resolution = resolver.resolveRequestUri(authRequest)
 
             resolution.validateInvalid<RequestValidationError.UnsupportedResponseType>()
         }
@@ -753,7 +630,7 @@ class UnvalidatedRequestResolverTest {
                     "&redirect_uri=https%3A%2F%2Fclient.example.org%2Fcb" +
                     "&client_metadata=$clientMetadataJwksInline"
 
-            val resolution = resolver().resolveRequestUri(authRequest)
+            val resolution = resolver.resolveRequestUri(authRequest)
 
             resolution.validateInvalid<RequestValidationError.MissingNonce>()
         }
@@ -773,7 +650,7 @@ class UnvalidatedRequestResolverTest {
                     (state?.let { "&state=$it" } ?: "") +
                     "&client_metadata=$clientMetadataJwksInline"
 
-            val resolution = resolver().resolveRequestUri(authRequest)
+            val resolution = resolver.resolveRequestUri(authRequest)
 
             resolution.validateInvalid<RequestValidationError.MissingClientId>()
         }
@@ -792,7 +669,7 @@ class UnvalidatedRequestResolverTest {
             for (i in chain.indices)
                 if (i > 0) chain[i - 1].verify(chain[i].publicKey)
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             false
         }
     }
@@ -815,18 +692,20 @@ class UnvalidatedRequestResolverTest {
     @DisplayName("when using transaction_data")
     @Nested
     inner class TransactionDataTest {
-        private val queryWithSingleCredential = BasicNameValuePair("dcql_query", readFileAsText("dcql/basic_example.json"))
-        private val queryWithMultipleCredentials = BasicNameValuePair("dcql_query", readFileAsText("dcql/complex_example.json"))
+
+        private val presentationExchangeQuery =
+            BasicNameValuePair("presentation_definition", readFileAsText("presentation-definition/basic_example.json"))
+        private val dcqlQuery = BasicNameValuePair("dcql_query", readFileAsText("dcql/basic_example.json"))
 
         private suspend fun testAndThen(
             transactionData: JsonArray,
-            query: NameValuePair,
+            query: NameValuePair = presentationExchangeQuery,
             block: suspend (Resolution) -> Unit,
         ) {
             val state = genState()
             val clientMetadata = buildJsonObject {
                 put("jwks", jwkSetJO)
-                put("vp_formats_supported", vpFormatsJO)
+                put("vp_formats", vpFormatsJO)
             }
             val authorizationUrl = URIBuilder("https://client.example.org/universal-link")
                 .addParameter("response_type", "vp_token")
@@ -838,13 +717,13 @@ class UnvalidatedRequestResolverTest {
                 .addParameter("client_metadata", clientMetadata.toString())
                 .addParameter("transaction_data", jsonSupport.encodeToString(transactionData))
                 .build()
-            val resolution = resolver().resolveRequestUri(authorizationUrl.toString())
+            val resolution = resolver.resolveRequestUri(authorizationUrl.toString())
             block(resolution)
         }
 
         private suspend fun testAndThen(
             transactionData: JsonObject,
-            query: NameValuePair,
+            query: NameValuePair = presentationExchangeQuery,
             block: suspend (Resolution) -> Unit,
         ) {
             testAndThen(
@@ -863,7 +742,7 @@ class UnvalidatedRequestResolverTest {
         @Test
         fun `if transaction_data contains non base64url encoded values, resolution fails`() = runTest {
             val transactionData = JsonArray(listOf(JsonPrimitive("invalid")))
-            testAndThen(transactionData, queryWithSingleCredential) {
+            testAndThen(transactionData) {
                 val error = it.validateInvalid<ResolutionError.InvalidTransactionData>()
                 val cause = assertIs<IllegalArgumentException>(error.cause)
                 assertEquals("The pad bits must be zeros", cause.message)
@@ -873,11 +752,11 @@ class UnvalidatedRequestResolverTest {
         @Test
         fun `if transaction_data contains non JsonObject values, resolution fails`() = runTest {
             val transactionData = JsonArray(listOf(JsonPrimitive(base64UrlNoPadding.encode("foo".encodeToByteArray()))))
-            testAndThen(transactionData, queryWithSingleCredential) {
+            testAndThen(transactionData) {
                 val error = it.validateInvalid<ResolutionError.InvalidTransactionData>()
                 val cause = assertIs<SerializationException>(error.cause)
                 assertEquals(
-                    "Unexpected JSON token at offset 0: Expected start of the object '{', but had 'f' instead at path: $\nJSON input: foo",
+                    "Unexpected JSON token at offset 0: Expected start of the object '{', but had 'f' instead at path: \$\nJSON input: foo",
                     cause.message,
                 )
             }
@@ -886,7 +765,7 @@ class UnvalidatedRequestResolverTest {
         @Test
         fun `if transaction_data contains no type, resolution fails`() = runTest {
             val transactionData = JsonObject(emptyMap())
-            testAndThen(transactionData, queryWithSingleCredential) {
+            testAndThen(transactionData) {
                 val error = it.validateInvalid<ResolutionError.InvalidTransactionData>()
                 val cause = assertIs<IllegalArgumentException>(error.cause)
                 assertEquals(
@@ -899,9 +778,9 @@ class UnvalidatedRequestResolverTest {
         @Test
         fun `if transaction_data contains non-string type, resolution fails`() = runTest {
             val transactionData = buildJsonObject {
-                put(OpenId4VPSpec.TRANSACTION_DATA_TYPE, 10)
+                put("type", 10)
             }
-            testAndThen(transactionData, queryWithSingleCredential) {
+            testAndThen(transactionData) {
                 val error = it.validateInvalid<ResolutionError.InvalidTransactionData>()
                 val cause = assertIs<IllegalArgumentException>(error.cause)
                 assertEquals(
@@ -913,15 +792,15 @@ class UnvalidatedRequestResolverTest {
 
         @Test
         fun `if transaction_data contains unsupported type, resolution fails`() = runTest {
-            val transactionData = TransactionData.sdJwtVc(
+            val transactionData = TransactionData(
                 TransactionDataType("unsupported"),
-                listOf(QueryId("my_credential")),
+                listOf(TransactionDataCredentialId("foo")),
             )
-            testAndThen(transactionData.json, queryWithSingleCredential) {
+            testAndThen(transactionData.json) {
                 val error = it.validateInvalid<ResolutionError.InvalidTransactionData>()
                 val cause = assertIs<IllegalArgumentException>(error.cause)
                 assertEquals(
-                    "Unsupported Transaction Data 'type': 'unsupported'",
+                    "Unsupported transaction_data 'type': 'unsupported'",
                     cause.message,
                 )
             }
@@ -930,9 +809,9 @@ class UnvalidatedRequestResolverTest {
         @Test
         fun `if transaction_data contains no credential_ids, resolution fails`() = runTest {
             val transactionData = buildJsonObject {
-                put(OpenId4VPSpec.TRANSACTION_DATA_TYPE, "basic-transaction-data")
+                put("type", "basic-transaction-data")
             }
-            testAndThen(transactionData, queryWithSingleCredential) {
+            testAndThen(transactionData) {
                 val error = it.validateInvalid<ResolutionError.InvalidTransactionData>()
                 val cause = assertIs<IllegalArgumentException>(error.cause)
                 assertEquals(
@@ -945,12 +824,12 @@ class UnvalidatedRequestResolverTest {
         @Test
         fun `if transaction_data contains non-string credential_ids, resolution fails`() = runTest {
             val transactionData = buildJsonObject {
-                put(OpenId4VPSpec.TRANSACTION_DATA_TYPE, "basic-transaction-data")
+                put("type", "basic-transaction-data")
                 putJsonArray("credential_ids") {
                     add(10)
                 }
             }
-            testAndThen(transactionData, queryWithSingleCredential) {
+            testAndThen(transactionData) {
                 val error = it.validateInvalid<ResolutionError.InvalidTransactionData>()
                 val cause = assertIs<IllegalArgumentException>(error.cause)
                 assertEquals(
@@ -963,15 +842,15 @@ class UnvalidatedRequestResolverTest {
         @Test
         fun `if transaction_data contains credential_ids that don't match inputdescriptor ids, resolution fails`() =
             runTest {
-                val transactionData = TransactionData.sdJwtVc(
+                val transactionData = TransactionData(
                     TransactionDataType("basic-transaction-data"),
-                    listOf(QueryId("invalid-id")),
+                    listOf(TransactionDataCredentialId("invalid-id")),
                 )
-                testAndThen(transactionData.json, queryWithSingleCredential) {
+                testAndThen(transactionData.json) {
                     val error = it.validateInvalid<ResolutionError.InvalidTransactionData>()
                     val cause = assertIs<IllegalArgumentException>(error.cause)
                     assertEquals(
-                        "Invalid Transaction Data 'credential_ids': '[invalid-id]'",
+                        "Invalid 'credential_ids': '[invalid-id]'",
                         cause.message,
                     )
                 }
@@ -979,31 +858,15 @@ class UnvalidatedRequestResolverTest {
 
         @Test
         fun `if transaction_data contains credential_ids that don't match query ids, resolution fails`() = runTest {
-            val transactionData = TransactionData.sdJwtVc(
+            val transactionData = TransactionData(
                 TransactionDataType("basic-transaction-data"),
-                listOf(QueryId("invalid-id")),
+                listOf(TransactionDataCredentialId("invalid-id")),
             )
-            testAndThen(transactionData.json, queryWithSingleCredential) {
+            testAndThen(transactionData.json, dcqlQuery) {
                 val error = it.validateInvalid<ResolutionError.InvalidTransactionData>()
                 val cause = assertIs<IllegalArgumentException>(error.cause)
                 assertEquals(
-                    "Invalid Transaction Data 'credential_ids': '[invalid-id]'",
-                    cause.message,
-                )
-            }
-        }
-
-        @Test
-        fun `if transaction_data contains credential_ids that have different format, resolution fails`() = runTest {
-            val transactionData = TransactionData.sdJwtVc(
-                TransactionDataType("basic-transaction-data"),
-                listOf(QueryId("my_credential_1"), QueryId("my_credential_2")),
-            )
-            testAndThen(transactionData.json, queryWithMultipleCredentials) {
-                val error = it.validateInvalid<ResolutionError.InvalidTransactionData>()
-                val cause = assertIs<IllegalArgumentException>(error.cause)
-                assertEquals(
-                    "Transaction Data must refer to Credentials that use the same Format",
+                    "Invalid 'credential_ids': '[invalid-id]'",
                     cause.message,
                 )
             }
@@ -1012,13 +875,13 @@ class UnvalidatedRequestResolverTest {
         @Test
         fun `if transaction_data contains non-list transaction_data_hashes_alg, resolution fails`() = runTest {
             val transactionData = buildJsonObject {
-                put(OpenId4VPSpec.TRANSACTION_DATA_TYPE, "basic-transaction-data")
-                putJsonArray(OpenId4VPSpec.TRANSACTION_DATA_CREDENTIAL_IDS) {
+                put("type", "basic-transaction-data")
+                putJsonArray("credential_ids") {
                     add("my_credential")
                 }
-                put(OpenId4VPSpec.TRANSACTION_DATA_HASH_ALGORITHMS, "invalid")
+                put("transaction_data_hashes_alg", "invalid")
             }
-            testAndThen(transactionData, queryWithSingleCredential) {
+            testAndThen(transactionData, dcqlQuery) {
                 val error = it.validateInvalid<ResolutionError.InvalidTransactionData>()
                 val cause = assertIs<IllegalArgumentException>(error.cause)
                 assertEquals(
@@ -1031,15 +894,15 @@ class UnvalidatedRequestResolverTest {
         @Test
         fun `if transaction_data contains non-string transaction_data_hashes_alg, resolution fails`() = runTest {
             val transactionData = buildJsonObject {
-                put(OpenId4VPSpec.TRANSACTION_DATA_TYPE, "basic-transaction-data")
-                putJsonArray(OpenId4VPSpec.TRANSACTION_DATA_CREDENTIAL_IDS) {
+                put("type", "basic-transaction-data")
+                putJsonArray("credential_ids") {
                     add("my_credential")
                 }
-                putJsonArray(OpenId4VPSpec.TRANSACTION_DATA_HASH_ALGORITHMS) {
+                putJsonArray("transaction_data_hashes_alg") {
                     add(15)
                 }
             }
-            testAndThen(transactionData, queryWithSingleCredential) {
+            testAndThen(transactionData, dcqlQuery) {
                 val error = it.validateInvalid<ResolutionError.InvalidTransactionData>()
                 val cause = assertIs<IllegalArgumentException>(error.cause)
                 assertEquals(
@@ -1051,16 +914,16 @@ class UnvalidatedRequestResolverTest {
 
         @Test
         fun `if transaction_data contains unsupported transaction_data_hashes_alg, resolution fails`() = runTest {
-            val transactionData = TransactionData.sdJwtVc(
+            val transactionData = TransactionData(
                 TransactionDataType("basic-transaction-data"),
-                listOf(QueryId("my_credential")),
+                listOf(TransactionDataCredentialId("my_credential")),
                 listOf(HashAlgorithm("sha-512")),
             )
-            testAndThen(transactionData.json, queryWithSingleCredential) {
+            testAndThen(transactionData.json, dcqlQuery) {
                 val error = it.validateInvalid<ResolutionError.InvalidTransactionData>()
                 val cause = assertIs<IllegalArgumentException>(error.cause)
                 assertEquals(
-                    "Unsupported Transaction Data 'transaction_data_hashes_alg': '[sha-512]'",
+                    "Unsupported 'transaction_data_hashes_alg': '[sha-512]'",
                     cause.message,
                 )
             }
@@ -1068,21 +931,21 @@ class UnvalidatedRequestResolverTest {
 
         @Test
         fun `if transaction_data is valid, when using dcql, resolution succeeds`() = runTest {
-            val transactionData = TransactionData.sdJwtVc(
+            val transactionData = TransactionData(
                 TransactionDataType("basic-transaction-data"),
-                listOf(QueryId("my_credential")),
+                listOf(TransactionDataCredentialId("my_credential")),
                 listOf(HashAlgorithm.SHA_256),
             )
-            testAndThen(transactionData.json, queryWithSingleCredential) {
+            testAndThen(transactionData.json, dcqlQuery) {
                 val request = it.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
                 val resolvedTransactionData = run {
                     val resolvedTransactionData = assertNotNull(request.transactionData)
                     assertEquals(1, resolvedTransactionData.size)
-                    assertIs<TransactionData.SdJwtVc>(resolvedTransactionData.first())
+                    resolvedTransactionData.first()
                 }
                 assertEquals(TransactionDataType("basic-transaction-data"), resolvedTransactionData.type)
                 assertEquals(
-                    listOf(QueryId("my_credential")),
+                    listOf(TransactionDataCredentialId("my_credential")),
                     resolvedTransactionData.credentialIds,
                 )
                 assertEquals(listOf(HashAlgorithm.SHA_256), resolvedTransactionData.hashAlgorithms)
@@ -1090,22 +953,22 @@ class UnvalidatedRequestResolverTest {
         }
 
         @Test
-        fun `if transaction_data is valid, resolution succeeds`() = runTest {
-            val transactionData = TransactionData.sdJwtVc(
+        fun `if transaction_data is valid, when using presentationexchange, resolution succeeds`() = runTest {
+            val transactionData = TransactionData(
                 TransactionDataType("basic-transaction-data"),
-                listOf(QueryId("my_credential")),
+                listOf(TransactionDataCredentialId("bankaccount_input")),
                 listOf(HashAlgorithm.SHA_256),
             )
-            testAndThen(transactionData.json, queryWithSingleCredential) {
+            testAndThen(transactionData.json) {
                 val request = it.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
                 val resolvedTransactionData = run {
                     val resolvedTransactionData = assertNotNull(request.transactionData)
                     assertEquals(1, resolvedTransactionData.size)
-                    assertIs<TransactionData.SdJwtVc>(resolvedTransactionData.first())
+                    resolvedTransactionData.first()
                 }
                 assertEquals(TransactionDataType("basic-transaction-data"), resolvedTransactionData.type)
                 assertEquals(
-                    listOf(QueryId("my_credential")),
+                    listOf(TransactionDataCredentialId("bankaccount_input")),
                     resolvedTransactionData.credentialIds,
                 )
                 assertEquals(listOf(HashAlgorithm.SHA_256), resolvedTransactionData.hashAlgorithms)
@@ -1115,70 +978,62 @@ class UnvalidatedRequestResolverTest {
         @Test
         fun `if transaction_data is valid, and contains no transaction_data_hashes_alg, resolution succeeds`() =
             runTest {
-                val transactionData = TransactionData.sdJwtVc(
+                val transactionData = TransactionData(
                     TransactionDataType("basic-transaction-data"),
-                    listOf(QueryId("my_credential")),
+                    listOf(TransactionDataCredentialId("bankaccount_input")),
                 )
-                testAndThen(transactionData.json, queryWithSingleCredential) {
+                testAndThen(transactionData.json) {
                     val request = it.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
                     val resolvedTransactionData = run {
                         val resolvedTransactionData = assertNotNull(request.transactionData)
                         assertEquals(1, resolvedTransactionData.size)
-                        assertIs<TransactionData.SdJwtVc>(resolvedTransactionData.first())
+                        resolvedTransactionData.first()
                     }
                     assertEquals(TransactionDataType("basic-transaction-data"), resolvedTransactionData.type)
                     assertEquals(
-                        listOf(QueryId("my_credential")),
+                        listOf(TransactionDataCredentialId("bankaccount_input")),
                         resolvedTransactionData.credentialIds,
                     )
-                    assertEquals(listOf(HashAlgorithm.SHA_256), resolvedTransactionData.hashAlgorithmsOrDefault)
+                    assertEquals(listOf(HashAlgorithm.SHA_256), resolvedTransactionData.hashAlgorithms)
                 }
             }
 
         @Test
-        fun `if transaction_data is valid, and contains transaction_data_hashes_alg without sha-256, resolution succeeds`() = runTest {
-            val transactionData = TransactionData.sdJwtVc(
-                TransactionDataType("basic-transaction-data"),
-                listOf(QueryId(("my_credential"))),
-                listOf(HashAlgorithm("sha-384")),
-            )
-            testAndThen(transactionData.json, queryWithSingleCredential) {
-                val request = it.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
-                val resolvedTransactionData = run {
-                    val resolvedTransactionData = assertNotNull(request.transactionData)
-                    assertEquals(1, resolvedTransactionData.size)
-                    assertIs<TransactionData.SdJwtVc>(resolvedTransactionData.first())
+        fun `if transaction_data is valid, and contains transaction_data_hashes_alg without sha-256, resolution succeeds`() =
+            runTest {
+                val transactionData = TransactionData(
+                    TransactionDataType("basic-transaction-data"),
+                    listOf(TransactionDataCredentialId(("bankaccount_input"))),
+                    listOf(HashAlgorithm("sha-384")),
+                )
+                testAndThen(transactionData.json) {
+                    val request = it.validateSuccess<ResolvedRequestObject.OpenId4VPAuthorization>()
+                    val resolvedTransactionData = run {
+                        val resolvedTransactionData = assertNotNull(request.transactionData)
+                        assertEquals(1, resolvedTransactionData.size)
+                        resolvedTransactionData.first()
+                    }
+                    assertEquals(TransactionDataType("basic-transaction-data"), resolvedTransactionData.type)
+                    assertEquals(
+                        listOf(TransactionDataCredentialId("bankaccount_input")),
+                        resolvedTransactionData.credentialIds,
+                    )
+                    assertEquals(listOf(HashAlgorithm("sha-384")), resolvedTransactionData.hashAlgorithms)
                 }
-                assertEquals(TransactionDataType("basic-transaction-data"), resolvedTransactionData.type)
-                assertEquals(
-                    listOf(QueryId("my_credential")),
-                    resolvedTransactionData.credentialIds,
-                )
-                assertEquals(listOf(HashAlgorithm("sha-384")), resolvedTransactionData.hashAlgorithms)
             }
-        }
-
-        @Test
-        fun `if transaction_data format is not supported, resolution fails`() = runTest {
-            val transactionData = TransactionData.sdJwtVc(
-                TransactionDataType("basic-transaction-data"),
-                listOf(QueryId("my_credential_2")),
-            )
-            testAndThen(transactionData.json, queryWithMultipleCredentials) {
-                val error = it.validateInvalid<ResolutionError.InvalidTransactionData>()
-                val cause = assertIs<IllegalArgumentException>(error.cause)
-                assertEquals(
-                    "Unsupported Transaction Data Format 'mso_mdoc'",
-                    cause.message,
-                )
-            }
-        }
     }
 }
 
 object Jackson {
-    @PublishedApi
-    internal val objectMapper: ObjectMapper by lazy { ObjectMapper() }
+    private val objectMapper: ObjectMapper by lazy { ObjectMapper() }
 
-    inline fun <reified T> toJsonObject(value: T): Any = objectMapper.readValue<Any>(Json.encodeToString(value))
+    fun toJsonObject(pd: PresentationDefinition): Any {
+        val jsonStr = with(PresentationExchange.jsonParser) { pd.encode() }
+        return objectMapper.readValue<Any>(jsonStr)
+    }
+
+    internal fun toJsonObject(metadata: UnvalidatedClientMetaData): Any {
+        val jsonStr = Json.encodeToString(metadata)
+        return objectMapper.readValue<Any>(jsonStr)
+    }
 }

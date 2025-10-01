@@ -15,23 +15,35 @@
  */
 package eu.europa.ec.eudi.openid4vp.internal.response
 
+import com.eygraber.uri.UriCodec
+import com.eygraber.uri.toURI
+import com.eygraber.uri.toUri
 import eu.europa.ec.eudi.openid4vp.*
+import eu.europa.ec.eudi.openid4vp.VpContent.DCQL
+import eu.europa.ec.eudi.openid4vp.VpContent.PresentationExchange
+import eu.europa.ec.eudi.openid4vp.dcql.QueryId
 import eu.europa.ec.eudi.openid4vp.internal.response.AuthorizationResponse.*
+import eu.europa.ec.eudi.prex.PresentationSubmission
 import io.ktor.client.*
 import io.ktor.client.call.*
 import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import io.ktor.utils.io.*
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import java.net.URI
 import java.net.URL
 
 /**
  * Default implementation of [Dispatcher]
+ *
+ * @param siopOpenId4VPConfig the wallet configuration
+ * @param httpClientFactory factory to obtain [HttpClient]
  */
 internal class DefaultDispatcher(
-    private val httpClient: HttpClient,
+    private val siopOpenId4VPConfig: SiopOpenId4VPConfig,
+    private val httpClientFactory: KtorHttpClientFactory,
 ) : Dispatcher, ErrorDispatcher {
 
     override suspend fun post(
@@ -54,7 +66,9 @@ internal class DefaultDispatcher(
 
     private suspend fun doPost(response: AuthorizationResponse): DispatchOutcome.VerifierResponse {
         val (responseUri, parameters) = formParameters(response)
-        return submitForm(httpClient, responseUri, parameters)
+        return httpClientFactory().use { httpClient ->
+            submitForm(httpClient, responseUri, parameters)
+        }
     }
 
     private fun formParameters(
@@ -62,12 +76,13 @@ internal class DefaultDispatcher(
     ): Pair<URL, Parameters> =
         when (response) {
             is DirectPost -> {
-                val parameters = parametersOf(null, response.data)
+                val parameters = DirectPostForm.parametersOf(response.data)
                 response.responseUri to parameters
             }
 
             is DirectPostJwt -> {
-                val parameters = parametersOf(response.responseEncryptionSpecification, response.data)
+                val jarmJwt = siopOpenId4VPConfig.jarmJwt(response.jarmRequirement, response.data)
+                val parameters = DirectPostJwtForm.parametersOf(jarmJwt)
                 response.responseUri to parameters
             }
 
@@ -87,23 +102,45 @@ internal class DefaultDispatcher(
             body = FormData(parameters)
         }
 
-        return when (response.status) {
-            HttpStatusCode.OK -> {
-                val redirectUri =
-                    try {
-                        response.body<JsonObject?>()
-                            ?.get("redirect_uri")
-                            ?.takeIf { it is JsonPrimitive }
-                            ?.jsonPrimitive?.contentOrNull
-                            ?.let { URI.create(it) }
-                    } catch (_: NoTransformationFoundException) {
-                        null
-                    }
-                DispatchOutcome.VerifierResponse.Accepted(redirectUri)
+        if (response.status != HttpStatusCode.OK) {
+            return DispatchOutcome.VerifierResponse.Rejected
+        }
+
+        var responseBody = response.body<String?>()
+
+        var redirectUri: URI? = null
+
+        // [customization] Payment feature
+        var paymentId: String? = null
+
+        if (responseBody != null) {
+            // [customization Bamcomat]
+            // reason: Bamcomat endpoint return Json with "escape character"
+            if (responseBody.startsWith("\"") && responseBody.endsWith("\"")) {
+                responseBody = responseBody.removePrefix("\"").removeSuffix("\"")
+            }
+            if (responseBody.contains("\\\"")) {
+                responseBody = responseBody.replace("\\\"", "\"")
             }
 
-            else -> DispatchOutcome.VerifierResponse.Rejected
+            val jsonResponseBody = Json.parseToJsonElement(responseBody)
+
+            if (jsonResponseBody.jsonObject.containsKey("error")) {
+                return DispatchOutcome.VerifierResponse.Rejected
+            }
+            if (jsonResponseBody.jsonObject.containsKey("redirect_uri")) {
+                redirectUri = jsonResponseBody.jsonObject["redirect_uri"]
+                    ?.takeIf { it is JsonPrimitive }
+                    ?.jsonPrimitive?.contentOrNull
+                    ?.let { URI.create(it) }!!
+            }
+            if (jsonResponseBody.jsonObject.containsKey("payment_id")) {
+                paymentId = jsonResponseBody.jsonObject["payment_id"]
+                    ?.takeIf { it is JsonPrimitive }
+                    ?.jsonPrimitive?.contentOrNull!!
+            }
         }
+        return DispatchOutcome.VerifierResponse.Accepted(redirectUri, paymentId)
     }
 
     override suspend fun encodeRedirectURI(
@@ -129,9 +166,9 @@ internal class DefaultDispatcher(
     ): DispatchOutcome.RedirectURI {
         val uri = when (response) {
             is Fragment -> response.encodeRedirectURI()
-            is FragmentJwt -> response.encodeRedirectURI()
+            is FragmentJwt -> response.encodeRedirectURI(siopOpenId4VPConfig)
             is Query -> response.encodeRedirectURI()
-            is QueryJwt -> response.encodeRedirectURI()
+            is QueryJwt -> response.encodeRedirectURI(siopOpenId4VPConfig)
             else -> error("Unexpected response $response")
         }
 
@@ -139,43 +176,44 @@ internal class DefaultDispatcher(
     }
 }
 
-internal fun parametersOf(
-    responseEncryptionSpecification: ResponseEncryptionSpecification?,
-    data: AuthorizationResponsePayload,
-): Parameters =
-    when {
-        null != responseEncryptionSpecification -> {
-            val encryptedJwt = responseEncryptionSpecification.encrypt(data)
-            DirectPostJwtForm.parametersOf(encryptedJwt)
-        }
-
-        else -> DirectPostForm.parametersOf(data)
-    }
-
 internal fun Query.encodeRedirectURI(): URI =
-    URLBuilder(redirectUri.toString())
-        .apply {
-            parameters.appendAll(parametersOf(null, data))
-        }.build().toURI()
+    with(redirectUri.toUri().buildUpon()) {
+        DirectPostForm.of(data).forEach { (key, value) -> appendQueryParameter(key, value) }
+        build()
+    }.toURI()
 
-internal fun QueryJwt.encodeRedirectURI(): URI =
-    URLBuilder(redirectUri.toString())
-        .apply {
-            parameters.appendAll(parametersOf(responseEncryptionSpecification, data))
-        }.build().toURI()
-
-internal fun Parameters.toFragment(): String =
-    entries().flatMap { (key, values) -> values.map { value -> "$key=$value" } }.joinToString("&")
+internal fun QueryJwt.encodeRedirectURI(siopOpenId4VPConfig: SiopOpenId4VPConfig): URI =
+    with(redirectUri.toUri().buildUpon()) {
+        val jarmJwt = siopOpenId4VPConfig.jarmJwt(jarmRequirement, data)
+        appendQueryParameter("response", jarmJwt)
+        build()
+    }.toURI()
 
 internal fun Fragment.encodeRedirectURI(): URI =
-    URLBuilder(redirectUri.toString()).apply {
-        fragment = parametersOf(null, data).toFragment()
-    }.build().toURI()
+    with(redirectUri.toUri().buildUpon()) {
+        val encodedFragment = DirectPostForm.of(data).map { (key, value) ->
+            val encodedKey = UriCodec.encode(key, null)
+            val encodedValue = UriCodec.encodeOrNull(value, null)
+            "$encodedKey=$encodedValue"
+        }.joinToString(separator = "&")
+        encodedFragment(encodedFragment)
+        build()
+    }.toURI()
 
-internal fun FragmentJwt.encodeRedirectURI(): URI =
-    URLBuilder(redirectUri.toString()).apply {
-        fragment = parametersOf(responseEncryptionSpecification, data).toFragment()
-    }.build().toURI()
+internal fun FragmentJwt.encodeRedirectURI(siopOpenId4VPConfig: SiopOpenId4VPConfig): URI =
+    with(redirectUri.toUri().buildUpon()) {
+        val jarmJwt = siopOpenId4VPConfig.jarmJwt(jarmRequirement, data)
+        val encodedFragment =
+            buildMap {
+                put("response", jarmJwt)
+            }.map { (key, value) ->
+                val encodedKey = UriCodec.encode(key, null)
+                val encodedValue = UriCodec.encodeOrNull(value, null)
+                "$encodedKey=$encodedValue"
+            }.joinToString(separator = "&")
+        encodedFragment(encodedFragment)
+        build()
+    }.toURI()
 
 /**
  * An object responsible for encoding a [AuthorizationResponsePayload] into
@@ -183,6 +221,7 @@ internal fun FragmentJwt.encodeRedirectURI(): URI =
  */
 internal object DirectPostForm {
 
+    private const val PRESENTATION_SUBMISSION_FORM_PARAM = "presentation_submission"
     private const val VP_TOKEN_FORM_PARAM = "vp_token"
     private const val STATE_FORM_PARAM = "state"
     private const val ID_TOKEN_FORM_PARAM = "id_token"
@@ -196,8 +235,21 @@ internal object DirectPostForm {
             }
         }
 
-    fun of(p: AuthorizationResponsePayload): Map<String, String> =
-        when (p) {
+    fun of(p: AuthorizationResponsePayload): Map<String, String> {
+        fun ps(ps: PresentationSubmission) = Json.encodeToString<PresentationSubmission>(ps)
+
+        fun MutableMap<String, String>.put(vpContent: VpContent) {
+            when (vpContent) {
+                is PresentationExchange -> {
+                    put(VP_TOKEN_FORM_PARAM, vpContent.verifiablePresentations.asParam())
+                    put(PRESENTATION_SUBMISSION_FORM_PARAM, ps(vpContent.presentationSubmission))
+                }
+
+                is DCQL -> put(VP_TOKEN_FORM_PARAM, vpContent.verifiablePresentations.asParam())
+            }
+        }
+
+        return when (p) {
             is AuthorizationResponsePayload.SiopAuthentication -> buildMap {
                 put(ID_TOKEN_FORM_PARAM, p.idToken)
                 p.state?.let {
@@ -206,7 +258,7 @@ internal object DirectPostForm {
             }
 
             is AuthorizationResponsePayload.OpenId4VPAuthorization -> buildMap {
-                put(VP_TOKEN_FORM_PARAM, p.verifiablePresentations.asParam())
+                put(p.vpContent)
                 p.state?.let {
                     put(STATE_FORM_PARAM, it)
                 }
@@ -214,7 +266,7 @@ internal object DirectPostForm {
 
             is AuthorizationResponsePayload.SiopOpenId4VPAuthentication -> buildMap {
                 put(ID_TOKEN_FORM_PARAM, p.idToken)
-                put(VP_TOKEN_FORM_PARAM, p.verifiablePresentations.asParam())
+                put(p.vpContent)
                 p.state?.let {
                     put(STATE_FORM_PARAM, it)
                 }
@@ -235,29 +287,46 @@ internal object DirectPostForm {
                 }
             }
         }
+    }
 }
 
-internal fun VerifiablePresentations.asJsonObject(): JsonObject =
+internal fun Map<QueryId, VerifiablePresentation>.asParam(): String =
     buildJsonObject {
-        value.entries
-            .forEach { (queryId, verifiablePresentations) ->
-                putJsonArray(queryId.value) {
-                    verifiablePresentations.forEach { verifiablePresentation ->
-                        when (verifiablePresentation) {
-                            is VerifiablePresentation.Generic -> add(verifiablePresentation.value)
-                            is VerifiablePresentation.JsonObj -> add(verifiablePresentation.value)
-                        }
-                    }
+        for ((key, value) in iterator()) {
+            put(key.value, value.asParam())
+        }
+    }.run(Json::encodeToString)
+
+internal fun List<VerifiablePresentation>.asParam(): String =
+    when (size) {
+        1 -> this.first().asParam()
+        0 -> error("Not expected")
+        else -> {
+            buildJsonArray {
+                for (vp in iterator()) {
+                    add(vp.asJson())
                 }
-            }
+            }.run(Json::encodeToString)
+        }
     }
 
-internal fun VerifiablePresentations.asParam(): String = Json.encodeToString(asJsonObject())
+internal fun VerifiablePresentation.asParam(): String =
+    when (this) {
+        is VerifiablePresentation.Generic -> value
+        is VerifiablePresentation.JsonObj -> Json.encodeToString(value)
+    }
+
+internal fun VerifiablePresentation.asJson(): JsonElement {
+    return when (this) {
+        is VerifiablePresentation.Generic -> JsonPrimitive(value)
+        is VerifiablePresentation.JsonObj -> value
+    }
+}
 
 internal object DirectPostJwtForm {
-    fun parametersOf(encryptedJwt: Jwt): Parameters =
+    fun parametersOf(jarmJwt: Jwt): Parameters =
         Parameters.build {
-            append("response", encryptedJwt)
+            append("response", jarmJwt)
         }
 }
 

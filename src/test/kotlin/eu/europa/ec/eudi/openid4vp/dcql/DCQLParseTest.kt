@@ -15,8 +15,8 @@
  */
 package eu.europa.ec.eudi.openid4vp.dcql
 
-import eu.europa.ec.eudi.openid4vp.OpenId4VPSpec
 import eu.europa.ec.eudi.openid4vp.internal.jsonSupport
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -25,7 +25,7 @@ import kotlin.test.fail
 class DCQLParseTest {
 
     @Test
-    fun whenMsoMdocNamespaceMissingAnExceptionIsRaised() {
+    fun whenMsoMdocNamespaceMissesAnExceptionIsRaised() {
         val json = """
             {
               "credentials": [
@@ -37,10 +37,11 @@ class DCQLParseTest {
                   },
                   "claims": [
                     {
-                      "path": ["vehicle_holder"]
+                      "claim_name": "vehicle_holder"
                     },
                     {
-                      "path": ["org.iso.18013.5.1", "first_name"]
+                      "namespace": "org.iso.18013.5.1",
+                      "claim_name": "first_name"
                     }
                   ]
                 }
@@ -57,7 +58,7 @@ class DCQLParseTest {
     }
 
     @Test
-    fun whenMsoMdocClaimNameMissingAnExceptionIsRaised() {
+    fun whenMsoMdocClaimNameMissesAnExceptionIsRaised() {
         val json = """
             {
               "credentials": [
@@ -69,7 +70,7 @@ class DCQLParseTest {
                   },
                   "claims": [
                     {
-                      "path": ["org.iso.18013.5.1"]
+                      "namespace": "org.iso.18013.5.1",
                     }
                   ]
                 }
@@ -79,37 +80,7 @@ class DCQLParseTest {
 
         try {
             jsonSupport.decodeFromString<DCQL>(json)
-            fail("An MsoMdoc query missing claim name was processed")
-        } catch (e: Throwable) {
-            assertIs<IllegalArgumentException>(e)
-        }
-    }
-
-    @Test
-    fun whenIntentToRetainIsUsedWithNonMsoMdocFormatsAnExceptionIsRaised() {
-        val json = """
-            {
-              "credentials": [
-                {
-                  "id": "my_credential",
-                  "format": "dc+sd-jwt",
-                  "meta": {
-                    "vct_values": [ "https://credentials.example.com/identity_credential" ]
-                  },
-                  "claims": [
-                    {
-                      "path": ["first_name"],
-                      "intent_to_retain": true
-                    }
-                  ]
-                }
-              ]
-            }
-        """.trimIndent()
-
-        try {
-            jsonSupport.decodeFromString<DCQL>(json)
-            fail("'${OpenId4VPSpec.DCQL_MSO_MDOC_INTENT_TO_RETAIN}' cannot be used with non MSO MDoc formats")
+            fail("An MsoMdoc query missing claim_name was processed")
         } catch (e: Throwable) {
             assertIs<IllegalArgumentException>(e)
         }
@@ -127,26 +98,32 @@ class DCQLParseTest {
                     "doctype_value": "org.iso.7367.1.mVRC"
                   },
                   "claims": [
-                    { "path": ["org.iso.7367.1", "vehicle_holder"] },
-                    { "path": ["org.iso.18013.5.1", "first_name"] }
+                    {
+                      "namespace": "org.iso.7367.1",
+                      "claim_name": "vehicle_holder"
+                    },
+                    {
+                      "namespace": "org.iso.18013.5.1",
+                      "claim_name": "first_name"
+                    }
                   ]
                 }
               ]
             }
         """.trimIndent(),
         expected = DCQL(
-            credentials = Credentials(
+            credentials = listOf(
                 CredentialQuery.mdoc(
                     id = QueryId("my_credential"),
                     msoMdocMeta = DCQLMetaMsoMdocExtensions(MsoMdocDocType("org.iso.7367.1.mVRC")),
                     claims = listOf(
                         ClaimsQuery.mdoc(
-                            namespace = "org.iso.7367.1",
-                            claimName = "vehicle_holder",
+                            namespace = MsoMdocNamespace("org.iso.7367.1"),
+                            claimName = MsoMdocClaimName("vehicle_holder"),
                         ),
                         ClaimsQuery.mdoc(
-                            namespace = "org.iso.18013.5.1",
-                            claimName = "first_name",
+                            namespace = MsoMdocNamespace("org.iso.18013.5.1"),
+                            claimName = MsoMdocClaimName("first_name"),
                         ),
                     ),
 
@@ -179,15 +156,21 @@ class DCQLParseTest {
                     "doctype_value": "org.iso.7367.1.mVRC"
                   },
                   "claims": [
-                    { "path": ["org.iso.7367.1", "vehicle_holder"] },
-                    { "path": ["org.iso.18013.5.1", "first_name"] }
+                    {
+                      "namespace": "org.iso.7367.1",
+                      "claim_name": "vehicle_holder"
+                    },
+                    {
+                      "namespace": "org.iso.18013.5.1",
+                      "claim_name": "first_name"
+                    }
                   ]
                 }
             ]
             }
         """.trimIndent(),
         expected = DCQL(
-            credentials = Credentials(
+            credentials = listOf(
                 CredentialQuery.sdJwtVc(
                     id = QueryId("pid"),
                     sdJwtVcMeta = DCQLMetaSdJwtVcExtensions(vctValues = listOf("https://credentials.example.com/identity_credential")),
@@ -202,12 +185,12 @@ class DCQLParseTest {
                     msoMdocMeta = DCQLMetaMsoMdocExtensions(MsoMdocDocType("org.iso.7367.1.mVRC")),
                     claims = listOf(
                         ClaimsQuery.mdoc(
-                            namespace = "org.iso.7367.1",
-                            claimName = "vehicle_holder",
+                            namespace = MsoMdocNamespace("org.iso.7367.1"),
+                            claimName = MsoMdocClaimName("vehicle_holder"),
                         ),
                         ClaimsQuery.mdoc(
-                            namespace = "org.iso.18013.5.1",
-                            claimName = "first_name",
+                            namespace = MsoMdocNamespace("org.iso.18013.5.1"),
+                            claimName = MsoMdocClaimName("first_name"),
                         ),
                     ),
                 ),
@@ -281,6 +264,7 @@ class DCQLParseTest {
               ],
               "credential_sets": [
                 {
+                  "purpose": "Identification",
                   "options": [
                     [ "pid" ],
                     [ "other_pid" ],
@@ -288,6 +272,7 @@ class DCQLParseTest {
                   ]
                 },
                 {
+                  "purpose": "Show your rewards card",
                   "required": false,
                   "options": [
                     [ "nice_to_have" ]
@@ -297,7 +282,7 @@ class DCQLParseTest {
             }
         """.trimIndent(),
         expected = DCQL(
-            credentials = Credentials(
+            credentials = listOf(
                 CredentialQuery.sdJwtVc(
                     id = QueryId("pid"),
                     sdJwtVcMeta = DCQLMetaSdJwtVcExtensions(vctValues = listOf("https://credentials.example.com/identity_credential")),
@@ -343,18 +328,20 @@ class DCQLParseTest {
                     ),
                 ),
             ),
-            credentialSets = CredentialSets(
+            credentialSets = listOf(
                 CredentialSetQuery(
+                    purpose = JsonPrimitive("Identification"),
                     options = listOf(
-                        CredentialQueryIds(listOf(QueryId("pid"))),
-                        CredentialQueryIds(listOf(QueryId("other_pid"))),
-                        CredentialQueryIds(listOf(QueryId("pid_reduced_cred_1"), QueryId("pid_reduced_cred_2"))),
+                        setOf(QueryId("pid")),
+                        setOf(QueryId("other_pid")),
+                        setOf(QueryId("pid_reduced_cred_1"), QueryId("pid_reduced_cred_2")),
                     ),
                 ),
                 CredentialSetQuery(
+                    purpose = JsonPrimitive("Show your rewards card"),
                     required = false,
                     options = listOf(
-                        CredentialQueryIds(listOf(QueryId("nice_to_have"))),
+                        setOf(QueryId("nice_to_have")),
                     ),
                 ),
             ),
@@ -375,15 +362,18 @@ class DCQLParseTest {
                   "claims": [
                     {
                       "id": "given_name",
-                      "path": ["org.iso.18013.5.1", "given_name"]
+                      "namespace": "org.iso.18013.5.1",
+                      "claim_name": "given_name"
                     },
                     {
                       "id": "family_name",
-                      "path": ["org.iso.18013.5.1", "family_name"]
+                      "namespace": "org.iso.18013.5.1",
+                      "claim_name": "family_name"
                     },
                     {
                       "id": "portrait",
-                      "path": ["org.iso.18013.5.1", "portrait"]
+                      "namespace": "org.iso.18013.5.1",
+                      "claim_name": "portrait"
                     }
                   ]
                 },
@@ -396,11 +386,13 @@ class DCQLParseTest {
                   "claims": [
                     {
                       "id": "resident_address",
-                      "path": ["org.iso.18013.5.1", "resident_address"]
+                      "namespace": "org.iso.18013.5.1",
+                      "claim_name": "resident_address"
                     },
                     {
                       "id": "resident_country",
-                      "path": ["org.iso.18013.5.1", "resident_country"]
+                      "namespace": "org.iso.18013.5.1",
+                      "claim_name": "resident_country"
                     }
                   ]
                 },
@@ -413,15 +405,18 @@ class DCQLParseTest {
                   "claims": [
                     {
                       "id": "given_name",
-                      "path": ["org.iso.23220.1", "given_name"]
+                      "namespace": "org.iso.23220.1",
+                      "claim_name": "given_name"
                     },
                     {
                       "id": "family_name",
-                      "path": ["org.iso.23220.1", "family_name"]
+                      "namespace": "org.iso.23220.1",
+                      "claim_name": "family_name"
                     },
                     {
                       "id": "portrait",
-                      "path": ["org.iso.23220.1", "portrait"]
+                      "namespace": "org.iso.23220.1",
+                      "claim_name": "portrait"
                     }
                   ]
                 },
@@ -434,23 +429,27 @@ class DCQLParseTest {
                   "claims": [
                     {
                       "id": "resident_address",
-                      "path": ["org.iso.23220.1", "resident_address"]
+                      "namespace": "org.iso.23220.1",
+                      "claim_name": "resident_address"
                     },
                     {
                       "id": "resident_country",
-                      "path": ["org.iso.23220.1", "resident_country"]
+                      "namespace": "org.iso.23220.1",
+                      "claim_name": "resident_country"
                     }
                   ]
                 }
               ],
               "credential_sets": [
                 {
+                  "purpose": "Identification",
                   "options": [
                     [ "mdl-id" ],
                     [ "photo_card-id" ]
                   ]
                 },
                 {
+                  "purpose": "Proof of address",
                   "required": false,
                   "options": [
                     [ "mdl-address" ],
@@ -461,25 +460,25 @@ class DCQLParseTest {
             }
         """.trimIndent(),
         expected = DCQL(
-            credentials = Credentials(
+            credentials = listOf(
                 CredentialQuery.mdoc(
                     id = QueryId("mdl-id"),
                     msoMdocMeta = DCQLMetaMsoMdocExtensions(MsoMdocDocType("org.iso.18013.5.1.mDL")),
                     claims = listOf(
                         ClaimsQuery.mdoc(
                             id = ClaimId("given_name"),
-                            namespace = "org.iso.18013.5.1",
-                            claimName = "given_name",
+                            namespace = MsoMdocNamespace("org.iso.18013.5.1"),
+                            claimName = MsoMdocClaimName("given_name"),
                         ),
                         ClaimsQuery.mdoc(
                             id = ClaimId("family_name"),
-                            namespace = "org.iso.18013.5.1",
-                            claimName = "family_name",
+                            namespace = MsoMdocNamespace("org.iso.18013.5.1"),
+                            claimName = MsoMdocClaimName("family_name"),
                         ),
                         ClaimsQuery.mdoc(
                             id = ClaimId("portrait"),
-                            namespace = "org.iso.18013.5.1",
-                            claimName = "portrait",
+                            namespace = MsoMdocNamespace("org.iso.18013.5.1"),
+                            claimName = MsoMdocClaimName("portrait"),
                         ),
                     ),
                 ),
@@ -489,13 +488,13 @@ class DCQLParseTest {
                     claims = listOf(
                         ClaimsQuery.mdoc(
                             id = ClaimId("resident_address"),
-                            namespace = "org.iso.18013.5.1",
-                            claimName = "resident_address",
+                            namespace = MsoMdocNamespace("org.iso.18013.5.1"),
+                            claimName = MsoMdocClaimName("resident_address"),
                         ),
                         ClaimsQuery.mdoc(
                             id = ClaimId("resident_country"),
-                            namespace = "org.iso.18013.5.1",
-                            claimName = "resident_country",
+                            namespace = MsoMdocNamespace("org.iso.18013.5.1"),
+                            claimName = MsoMdocClaimName("resident_country"),
                         ),
                     ),
                 ),
@@ -505,18 +504,18 @@ class DCQLParseTest {
                     claims = listOf(
                         ClaimsQuery.mdoc(
                             id = ClaimId("given_name"),
-                            namespace = "org.iso.23220.1",
-                            claimName = "given_name",
+                            namespace = MsoMdocNamespace("org.iso.23220.1"),
+                            claimName = MsoMdocClaimName("given_name"),
                         ),
                         ClaimsQuery.mdoc(
                             id = ClaimId("family_name"),
-                            namespace = "org.iso.23220.1",
-                            claimName = "family_name",
+                            namespace = MsoMdocNamespace("org.iso.23220.1"),
+                            claimName = MsoMdocClaimName("family_name"),
                         ),
                         ClaimsQuery.mdoc(
                             id = ClaimId("portrait"),
-                            namespace = "org.iso.23220.1",
-                            claimName = "portrait",
+                            namespace = MsoMdocNamespace("org.iso.23220.1"),
+                            claimName = MsoMdocClaimName("portrait"),
                         ),
                     ),
                 ),
@@ -526,29 +525,31 @@ class DCQLParseTest {
                     claims = listOf(
                         ClaimsQuery.mdoc(
                             id = ClaimId("resident_address"),
-                            namespace = "org.iso.23220.1",
-                            claimName = "resident_address",
+                            namespace = MsoMdocNamespace("org.iso.23220.1"),
+                            claimName = MsoMdocClaimName("resident_address"),
                         ),
                         ClaimsQuery.mdoc(
                             id = ClaimId("resident_country"),
-                            namespace = "org.iso.23220.1",
-                            claimName = "resident_country",
+                            namespace = MsoMdocNamespace("org.iso.23220.1"),
+                            claimName = MsoMdocClaimName("resident_country"),
                         ),
                     ),
                 ),
             ),
-            credentialSets = CredentialSets(
+            credentialSets = listOf(
                 CredentialSetQuery(
+                    purpose = JsonPrimitive("Identification"),
                     options = listOf(
-                        CredentialQueryIds(listOf(QueryId("mdl-id"))),
-                        CredentialQueryIds(listOf(QueryId("photo_card-id"))),
+                        setOf(QueryId("mdl-id")),
+                        setOf(QueryId("photo_card-id")),
                     ),
                 ),
                 CredentialSetQuery(
+                    purpose = JsonPrimitive("Proof of address"),
                     required = false,
                     options = listOf(
-                        CredentialQueryIds(listOf(QueryId("mdl-address"))),
-                        CredentialQueryIds(listOf(QueryId("photo_card-address"))),
+                        setOf(QueryId("mdl-address")),
+                        setOf(QueryId("photo_card-address")),
                     ),
                 ),
             ),
@@ -582,7 +583,7 @@ class DCQLParseTest {
             }
         """.trimIndent(),
         expected = DCQL(
-            credentials = Credentials(
+            credentials = listOf(
                 CredentialQuery.sdJwtVc(
                     id = QueryId("pid"),
                     sdJwtVcMeta = DCQLMetaSdJwtVcExtensions(vctValues = listOf("https://credentials.example.com/identity_credential")),
@@ -594,8 +595,8 @@ class DCQLParseTest {
                         ClaimsQuery.sdJwtVc(id = ClaimId("e"), path = ClaimPath.claim("date_of_birth")),
                     ),
                     claimSets = listOf(
-                        ClaimSet(listOf(ClaimId("a"), ClaimId("c"), ClaimId("d"), ClaimId("e"))),
-                        ClaimSet(listOf(ClaimId("a"), ClaimId("b"), ClaimId("e"))),
+                        setOf(ClaimId("a"), ClaimId("c"), ClaimId("d"), ClaimId("e")),
+                        setOf(ClaimId("a"), ClaimId("b"), ClaimId("e")),
                     ),
                 ),
             ),

@@ -21,8 +21,17 @@ import eu.europa.ec.eudi.openid4vp.internal.jsonSupport
 import kotlinx.serialization.Required
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.*
-import java.net.URL
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
+
+typealias Credentials = List<CredentialQuery>
+typealias CredentialSets = List<CredentialSetQuery>
+typealias CredentialSet = Set<QueryId>
+typealias ClaimSet = Set<ClaimId>
 
 @Serializable
 data class DCQL(
@@ -36,133 +45,36 @@ data class DCQL(
      */
     @SerialName(OpenId4VPSpec.DCQL_CREDENTIAL_SETS) val credentialSets: CredentialSets? = null,
 
-) : java.io.Serializable {
+) {
     init {
-        credentialSets?.ensureKnownIds(credentials)
+        val uniqueIds = credentials.ensureValid()
+        credentialSets?.apply { ensureValid(uniqueIds) }
     }
-}
-
-/**
- * A non-empty list of [credential queries][CredentialQuery],
- * having unique [ids][CredentialQuery.id]
- */
-@Serializable
-@JvmInline
-value class Credentials(val value: List<CredentialQuery>) : java.io.Serializable {
-
-    init {
-        require(value.isNotEmpty()) { "${OpenId4VPSpec.DCQL_CREDENTIALS} cannot be empty" }
-        value.ensureUniqueIds()
-    }
-
-    val ids: List<QueryId> get() = value.map { it.id }
-
-    override fun toString(): String = value.toString()
 
     companion object {
+        private fun Credentials.ensureValid(): Set<QueryId> {
+            require(isNotEmpty()) { "At least one credential must be defined" }
+            return ensureUniqueIds()
+        }
 
-        @JvmStatic
-        @JvmName("of")
-        operator fun invoke(vararg value: CredentialQuery): Credentials = Credentials(value.toList())
-
-        private fun List<CredentialQuery>.ensureUniqueIds() {
+        private fun Credentials.ensureUniqueIds(): Set<QueryId> {
             val uniqueIds = map { it.id }.toSet()
             require(uniqueIds.size == size) {
                 "Within the Authorization Request, the same credential query id MUST NOT be present more than once"
             }
+            return uniqueIds
         }
-    }
-}
 
-/**
- * A non-empty list of [credential set queries][CredentialSetQuery]
- */
-@Serializable
-@JvmInline
-value class CredentialSets(val value: List<CredentialSetQuery>) : java.io.Serializable {
-
-    init {
-        require(value.isNotEmpty()) {
-            "${OpenId4VPSpec.DCQL_CREDENTIAL_SETS} cannot be empty, if provided"
+        private fun CredentialSets.ensureValid(queryIds: Set<QueryId>) {
+            require(isNotEmpty())
+            forEach { credentialSet -> credentialSet.ensureOptionsWithKnownIds(queryIds) }
         }
-    }
 
-    /**
-     * Makes sure that all the [credential set queries][value]
-     * have options that reference the ids of the given [Credentials]
-     * @param credentials the queries against which the [credential set queries][value] will be checked
-     * @throws IllegalArgumentException if the above check fails
-     */
-    fun ensureKnownIds(credentials: Credentials): CredentialSets = apply {
-        val violations = value.mapIndexedNotNull { index, credentialSet ->
-            val invaliOptions = credentialSet.options.mapIndexedNotNull { optionIndex, option ->
-                option.unknownIds(credentials).takeIf { it.isNotEmpty() }?.let { unknownIds ->
-                    optionIndex to unknownIds
-                }
-            }
-            invaliOptions.takeIf { it.isNotEmpty() }?.let {
-                index to invaliOptions
-            }
-        }.toMap()
-        require(violations.isEmpty()) {
-            buildString {
-                appendLine("The following credential set queries have invalid options:")
-                violations.forEach { (index, invaliOptions) ->
-                    appendLine("[$index]:")
-                    invaliOptions.forEach { (optionIndex, unknownIds) ->
-                        appendLine("[$optionIndex]:")
-                        appendLine("  Unknown credential query ids: $unknownIds")
-                    }
-                }
+        private fun CredentialSetQuery.ensureOptionsWithKnownIds(knownIds: Set<QueryId>) {
+            options.forEach { credentialSet ->
+                require(credentialSet.all { it in knownIds }) { "Unknown credential query ids in option $credentialSet" }
             }
         }
-    }
-
-    override fun toString(): String = value.toString()
-
-    companion object {
-        @JvmStatic
-        @JvmName("of")
-        operator fun invoke(vararg value: CredentialSetQuery) = CredentialSets(value.toList())
-    }
-}
-
-@Serializable
-@JvmInline
-value class TrustedAuthorityType(val value: String) : java.io.Serializable {
-    init {
-        require(value.isNotBlank()) { "TrustedAuthorityType cannot be blank" }
-    }
-
-    override fun toString(): String = value
-
-    companion object {
-        val AuthorityKeyIdentifier: TrustedAuthorityType get() = TrustedAuthorityType(OpenId4VPSpec.DCQL_TRUSTED_AUTHORITY_TYPE_AKI)
-        val TrustedList: TrustedAuthorityType get() = TrustedAuthorityType(OpenId4VPSpec.DCQL_TRUSTED_AUTHORITY_TYPE_ETSI_TL)
-        val OpenIdFederation: TrustedAuthorityType get() = TrustedAuthorityType(OpenId4VPSpec.DCQL_TRUSTED_AUTHORITY_TYPE_OPENID_FEDERATION)
-    }
-}
-
-@Serializable
-data class TrustedAuthority(
-    @SerialName(OpenId4VPSpec.DCQL_TRUSTED_AUTHORITY_TYPE) @Required val type: TrustedAuthorityType,
-    @SerialName(OpenId4VPSpec.DCQL_TRUSTED_AUTHORITY_VALUES) @Required val values: List<String>,
-) : java.io.Serializable {
-    init {
-        require(values.isNotEmpty()) { "${OpenId4VPSpec.DCQL_TRUSTED_AUTHORITY_VALUES} cannot be empty" }
-        require(values.all { it.isNotBlank() }) { "${OpenId4VPSpec.DCQL_TRUSTED_AUTHORITY_VALUES} cannot contain blank values" }
-    }
-
-    @Suppress("unused")
-    companion object {
-        fun authorityKeyIdentifiers(values: List<String>): TrustedAuthority =
-            TrustedAuthority(TrustedAuthorityType.AuthorityKeyIdentifier, values)
-
-        fun trustedLists(values: List<URL>): TrustedAuthority =
-            TrustedAuthority(TrustedAuthorityType.TrustedList, values.map { it.toExternalForm() })
-
-        fun federatedEntities(values: List<URL>): TrustedAuthority =
-            TrustedAuthority(TrustedAuthorityType.OpenIdFederation, values.map { it.toExternalForm() })
     }
 }
 
@@ -171,7 +83,7 @@ data class TrustedAuthority(
  */
 @Serializable
 @JvmInline
-value class QueryId(val value: String) : java.io.Serializable {
+value class QueryId(val value: String) {
     init {
         DCQLId.ensureValid(value)
     }
@@ -184,119 +96,71 @@ value class QueryId(val value: String) : java.io.Serializable {
  */
 @Serializable
 data class CredentialQuery(
-    /**
-     * A string identifying the Credential in the response and, if provided, the constraints in credential_sets
-     */
     @SerialName(OpenId4VPSpec.DCQL_ID) @Required val id: QueryId,
     @SerialName(OpenId4VPSpec.DCQL_FORMAT) @Required val format: Format,
     /**
      * An object defining additional properties requested by the Verifier that apply
      * to the metadata and validity data of the Credential.
      * The properties of this object are defined per Credential Format.
+     * If omitted, no specific constraints are placed on the metadata or validity of the requested Credential.
+     *
      * @see [CredentialQuery.metaMsoMdoc]
      * @see [CredentialQuery.metaSdJwtVc]
+     * @see <a href="https://openid.net/specs/openid-4-verifiable-presentations-1_0.html#section-6.1-3.6">https://openid.net/specs/openid-4-verifiable-presentations-1_0.html#section-6.1-3.6</a>
      */
-    @SerialName(OpenId4VPSpec.DCQL_META) @Required val meta: JsonObject,
-    /**
-     * A boolean which indicates whether multiple Credentials can be returned for this Credential Query
-     */
-    @SerialName(OpenId4VPSpec.DCQL_MULTIPLE) val multiple: Boolean? = null,
-    @SerialName(OpenId4VPSpec.DCQL_TRUSTED_AUTHORITIES) val trustedAuthorities: List<TrustedAuthority>? = null,
-    /**
-     * A boolean which indicates whether the Verifier requires a Cryptographic Holder Binding proof.
-     * The default value is true, i.e., a Verifiable Presentation with Cryptographic Holder Binding is required.
-     * If set to false, the Verifier accepts a Credential without Cryptographic Holder Binding proof.
-     */
-    @SerialName(OpenId4VPSpec.DCQL_REQUIRE_CRYPTOGRAPHIC_HB) val requireCryptographicHolderBinding: Boolean? = null,
+    @SerialName(OpenId4VPSpec.DCQL_META) val meta: JsonObject? = null,
+
     /**
      * A non-empty list that specifies claims in the requested Credential.
      */
     @SerialName(OpenId4VPSpec.DCQL_CLAIMS) val claims: List<ClaimsQuery>? = null,
+
     /**
      *A non-empty set containing sets of identifiers for elements in claims that
      * specifies which combinations of claims for the Credential are requested
      */
     @SerialName(OpenId4VPSpec.DCQL_CLAIM_SETS) val claimSets: List<ClaimSet>? = null,
 
-) : java.io.Serializable {
+) {
 
     init {
         if (claims != null) {
             claims.ensureValid(format)
             claimSets?.ensureValid(claims)
         } else {
-            require(claimSets == null) {
-                "Cannot provide ${OpenId4VPSpec.DCQL_CLAIM_SETS} without ${OpenId4VPSpec.DCQL_CLAIMS}"
-            }
-        }
-        if (null != trustedAuthorities) {
-            require(trustedAuthorities.isNotEmpty()) {
-                "${OpenId4VPSpec.DCQL_TRUSTED_AUTHORITIES} cannot be empty"
-            }
+            require(claimSets == null) { "Cannot provide ${OpenId4VPSpec.DCQL_CLAIM_SETS} without ${OpenId4VPSpec.DCQL_CLAIMS}" }
         }
     }
 
-    @Suppress("unused")
-    val multipleOrDefault: Boolean
-        get() = multiple ?: DEFAULT_MULTIPLE_VALUE
-
-    @Suppress("unused")
-    val requireCryptographicHolderBindingOrDefault: Boolean
-        get() = requireCryptographicHolderBinding ?: DEFAULT_REQUIRE_CRYPTOGRAPHIC_HOLDER_BINDING_VALUE
-
     companion object {
-        private const val DEFAULT_MULTIPLE_VALUE: Boolean = false
-        private const val DEFAULT_REQUIRE_CRYPTOGRAPHIC_HOLDER_BINDING_VALUE: Boolean = true
+
         fun sdJwtVc(
             id: QueryId,
-            sdJwtVcMeta: DCQLMetaSdJwtVcExtensions,
-            multiple: Boolean? = null,
-            trustedAuthorities: List<TrustedAuthority>? = null,
-            requireCryptographicHolderBinding: Boolean? = null,
+            sdJwtVcMeta: DCQLMetaSdJwtVcExtensions? = null,
             claims: List<ClaimsQuery>? = null,
             claimSets: List<ClaimSet>? = null,
         ): CredentialQuery {
-            val meta = sdJwtVcMeta.let { jsonSupport.encodeToJsonElement(it).jsonObject }
-            return CredentialQuery(
-                id,
-                Format.SdJwtVc,
-                meta,
-                multiple,
-                trustedAuthorities,
-                requireCryptographicHolderBinding,
-                claims,
-                claimSets,
-            )
+            val meta = sdJwtVcMeta?.let { jsonSupport.encodeToJsonElement(it).jsonObject }
+            return CredentialQuery(id, Format.SdJwtVc, meta, claims, claimSets)
         }
 
         fun mdoc(
             id: QueryId,
-            msoMdocMeta: DCQLMetaMsoMdocExtensions,
-            multiple: Boolean? = null,
-            trustedAuthorities: List<TrustedAuthority>? = null,
-            requireCryptographicHolderBinding: Boolean? = null,
+            msoMdocMeta: DCQLMetaMsoMdocExtensions? = null,
             claims: List<ClaimsQuery>? = null,
             claimSets: List<ClaimSet>? = null,
         ): CredentialQuery {
-            val meta = msoMdocMeta.let { jsonSupport.encodeToJsonElement(it).jsonObject }
-            return CredentialQuery(
-                id,
-                Format.MsoMdoc,
-                meta,
-                multiple,
-                trustedAuthorities,
-                requireCryptographicHolderBinding,
-                claims,
-                claimSets,
-            )
+            val meta = msoMdocMeta?.let { jsonSupport.encodeToJsonElement(it).jsonObject }
+            return CredentialQuery(id, Format.MsoMdoc, meta, claims, claimSets)
         }
 
         private fun List<ClaimsQuery>.ensureValid(format: Format) {
             require(isNotEmpty()) { "At least one claim must be defined" }
             ensureUniqueIds()
             when (format) {
-                Format.MsoMdoc -> forEach { ClaimsQuery.ensureMsoMdoc(it) }
-                else -> forEach { ClaimsQuery.ensureNotMsoMdoc(it) }
+                Format.MsoMdoc -> {
+                    forEach { ClaimsQuery.ensureMsoMdocExtensions(it) }
+                }
             }
         }
 
@@ -312,42 +176,13 @@ data class CredentialQuery(
             val claimIds = claims.mapNotNull { it.id }
             require(this.isNotEmpty()) { "${OpenId4VPSpec.DCQL_CLAIM_SETS} cannot be empty" }
             this.forEach { claimSet ->
-                claimSet.ensureKnownClaimIds(claimIds)
-            }
-        }
-    }
-}
 
-@Serializable
-@JvmInline
-value class ClaimSet(val value: List<ClaimId>) : java.io.Serializable {
-
-    init {
-        value.ensureValid()
-    }
-
-    fun ensureKnownClaimIds(claimIds: List<ClaimId>) {
-        require(value.all { id -> id in claimIds }) { "Unknown claim ids" }
-    }
-
-    override fun toString(): String = value.toString()
-
-    companion object {
-        private fun List<ClaimId>.ensureValid() {
-            ensureNotEmpty()
-            ensureUniqueIds()
-        }
-
-        private fun List<ClaimId>.ensureNotEmpty() {
-            require(isNotEmpty()) {
-                "Each element of ${OpenId4VPSpec.DCQL_CLAIM_SETS} cannot be empty"
-            }
-        }
-
-        private fun List<ClaimId>.ensureUniqueIds() {
-            val uniqueIds = map { it.value }.toSet()
-            require(uniqueIds.size == size) {
-                "Within a ClaimSet, the same claim id MUST NOT be present more than once"
+                require(claimSet.isNotEmpty()) {
+                    "Each element of ${OpenId4VPSpec.DCQL_CLAIM_SETS} cannot be empty"
+                }
+                require(claimSet.all { id -> id in claimIds }) {
+                    "Unknown claim ids within $claimSet"
+                }
             }
         }
     }
@@ -360,73 +195,40 @@ internal inline fun <reified T> JsonObject?.metaAs(): T? = this?.let { jsonSuppo
 @Serializable
 data class CredentialSetQuery(
 
-    @SerialName(OpenId4VPSpec.DCQL_OPTIONS) @Required val options: List<CredentialQueryIds>,
+    @SerialName(OpenId4VPSpec.DCQL_OPTIONS) @Required val options: List<CredentialSet>,
+
     /**
      * A boolean which indicates whether this set of Credentials is required
      * to satisfy the particular use case at the Verifier.
      *
      * If omitted, the default value is true
      */
-    @SerialName(OpenId4VPSpec.DCQL_REQUIRED) val required: Boolean? = null,
-) : java.io.Serializable {
+    @SerialName(OpenId4VPSpec.DCQL_REQUIRED) val required: Boolean? = DefaultRequiredValue,
+
+    /**
+     *  A string, number or object specifying the purpose of the query.
+     *  [OpenId4VPSpec]  does not define a specific structure or specific values for this property.
+     *  The purpose is intended to be used by the Verifier to communicate the reason for the query to the Wallet.
+     *  The Wallet MAY use this information to show the user the reason for the request
+     */
+    @SerialName(OpenId4VPSpec.DCQL_PURPOSE) val purpose: JsonElement? = null,
+) {
 
     init {
-        require(options.isNotEmpty()) { "${OpenId4VPSpec.DCQL_OPTIONS} cannot be empty" }
-        val emptyOptions =
-            options.mapIndexedNotNull { index, credentialSet -> index.takeIf { credentialSet.value.isEmpty() } }
-        require(emptyOptions.isEmpty()) {
-            "${OpenId4VPSpec.DCQL_OPTIONS} must contain non-empty arrays. Violations at $emptyOptions"
+        options.forEach { credentialSet ->
+            require(credentialSet.isNotEmpty()) { "An credentialSet must have at least one CredentialQueryId" }
         }
     }
-
-    @Suppress("unused")
-    val requiredOrDefault: Boolean
-        get() = required ?: DEFAULT_REQUIRED_VALUE
 
     companion object {
 
-        private const val DEFAULT_REQUIRED_VALUE: Boolean = true
-    }
-}
-
-/**
- * A non-empty list of [query ids][QueryId]
- */
-@Serializable
-@JvmInline
-value class CredentialQueryIds(val value: List<QueryId>) : java.io.Serializable {
-
-    init {
-        value.ensureValid()
-    }
-
-    fun unknownIds(credentials: Credentials): List<QueryId> = value.filter { it !in credentials.ids }
-
-    override fun toString(): String = value.toString()
-
-    companion object {
-
-        fun List<QueryId>.ensureValid() {
-            ensureNotEmpty()
-            ensureUniqueIds()
-        }
-
-        private fun List<QueryId>.ensureNotEmpty() {
-            require(isNotEmpty()) { "${OpenId4VPSpec.DCQL_OPTIONS} elements cannot be empty" }
-        }
-
-        private fun List<QueryId>.ensureUniqueIds() {
-            val uniqueIds = map { it.value }.toSet()
-            require(uniqueIds.size == size) {
-                "Within a CredentialSet, the same credential query id MUST NOT be present more than once"
-            }
-        }
+        val DefaultRequiredValue: Boolean? = true
     }
 }
 
 @Serializable
 @JvmInline
-value class ClaimId(val value: String) : java.io.Serializable {
+value class ClaimId(val value: String) {
     init {
         DCQLId.ensureValid(value)
     }
@@ -437,60 +239,43 @@ value class ClaimId(val value: String) : java.io.Serializable {
 @Serializable
 data class ClaimsQuery(
     @SerialName(OpenId4VPSpec.DCQL_ID) val id: ClaimId? = null,
-    @Required @SerialName(OpenId4VPSpec.DCQL_PATH) val path: ClaimPath,
+    @SerialName(OpenId4VPSpec.DCQL_PATH) val path: ClaimPath? = null,
     @SerialName(OpenId4VPSpec.DCQL_VALUES) val values: JsonArray? = null,
-    @SerialName(OpenId4VPSpec.DCQL_MSO_MDOC_INTENT_TO_RETAIN) override val intentToRetain: Boolean? = null,
-) : MsoMdocClaimsQueryExtension, java.io.Serializable {
+    @SerialName(OpenId4VPSpec.DCQL_MSO_MDOC_NAMESPACE) override val namespace: MsoMdocNamespace? = null,
+    @SerialName(OpenId4VPSpec.DCQL_MSO_MDOC_CLAIM_NAME) override val claimName: MsoMdocClaimName? = null,
+) : MsoMdocClaimsQueryExtension {
 
     init {
-        values?.ensureContainsOnlyPrimitives()
+        val isJson = path != null && namespace == null && claimName == null
+        val isMdoc = path == null && namespace != null && claimName != null
+
+        require(isJson xor isMdoc) {
+            "Either '${OpenId4VPSpec.DCQL_PATH}', or '${OpenId4VPSpec.DCQL_MSO_MDOC_NAMESPACE}' " +
+                "and '${OpenId4VPSpec.DCQL_MSO_MDOC_CLAIM_NAME}' must be provided"
+        }
     }
 
     companion object {
+
         fun sdJwtVc(
             id: ClaimId? = null,
             path: ClaimPath,
             values: JsonArray? = null,
-        ): ClaimsQuery = ClaimsQuery(id, path, values, null)
+        ): ClaimsQuery = ClaimsQuery(id, path, values)
 
         fun mdoc(
             id: ClaimId? = null,
-            path: ClaimPath,
             values: JsonArray? = null,
-            intentToRetain: Boolean? = null,
-        ): ClaimsQuery = ClaimsQuery(id, path, values, intentToRetain).also { ensureMsoMdoc(it) }
+            namespace: MsoMdocNamespace,
+            claimName: MsoMdocClaimName,
+        ): ClaimsQuery = ClaimsQuery(id = id, path = null, values = values, namespace = namespace, claimName = claimName)
 
-        fun mdoc(
-            id: ClaimId? = null,
-            namespace: String,
-            claimName: String,
-            values: JsonArray? = null,
-            intentToRetain: Boolean? = null,
-        ): ClaimsQuery = mdoc(id, ClaimPath.claim(namespace).claim(claimName), values, intentToRetain)
-
-        fun ensureMsoMdoc(claimsQuery: ClaimsQuery) {
-            require(2 == claimsQuery.path.value.size) {
-                "ClaimPaths for MSO MDoc based formats must have exactly two elements"
+        fun ensureMsoMdocExtensions(claimsQuery: ClaimsQuery) {
+            requireNotNull(claimsQuery.namespace) {
+                "Namespace is required if the credential format is based on the mdoc format "
             }
-            require(claimsQuery.path.value.all { it is ClaimPathElement.Claim }) {
-                "ClaimPaths for MSO MDoc based formats must contain only Claim ClaimPathElements"
-            }
-        }
-
-        fun ensureNotMsoMdoc(claimsQuery: ClaimsQuery) {
-            require(null == claimsQuery.intentToRetain) {
-                "'${OpenId4VPSpec.DCQL_MSO_MDOC_INTENT_TO_RETAIN}' can be used only with MSO MDoc based formats"
-            }
-        }
-
-        fun JsonArray.ensureContainsOnlyPrimitives() {
-            val nonPrimitiveElements = mapIndexedNotNull { index, jsonElement ->
-                if (jsonElement !is JsonPrimitive || jsonElement == JsonNull) {
-                    index
-                } else null
-            }
-            require(nonPrimitiveElements.isEmpty()) {
-                "${OpenId4VPSpec.DCQL_VALUES} should contain only primitive, non-null, elements. Violations at $nonPrimitiveElements"
+            requireNotNull(claimsQuery.claimName) {
+                "Claim name is required if the credential format is based on the mdoc format "
             }
         }
     }
@@ -507,14 +292,8 @@ data class DCQLMetaSdJwtVcExtensions(
      * All elements in the array MUST be valid type identifiers.
      * The Wallet may return credentials that inherit from any of the specified types
      */
-    @SerialName(OpenId4VPSpec.DCQL_SD_JWT_VC_VCT_VALUES) @Required val vctValues: List<String>,
-
-) : java.io.Serializable {
-    init {
-        require(vctValues.isNotEmpty()) { "${OpenId4VPSpec.DCQL_SD_JWT_VC_VCT_VALUES} cannot be empty" }
-        require(vctValues.all { it.isNotBlank() }) { "${OpenId4VPSpec.DCQL_SD_JWT_VC_VCT_VALUES} cannot contain blank values" }
-    }
-}
+    @SerialName(OpenId4VPSpec.DCQL_SD_JWT_VC_VCT_VALUES) val vctValues: List<String>?,
+)
 
 //
 //
@@ -523,7 +302,7 @@ data class DCQLMetaSdJwtVcExtensions(
 
 @Serializable
 @JvmInline
-value class MsoMdocDocType(val value: String) : java.io.Serializable {
+value class MsoMdocDocType(val value: String) {
     init {
         require(value.isNotBlank()) { "Doctype can't be blank" }
     }
@@ -536,24 +315,54 @@ value class MsoMdocDocType(val value: String) : java.io.Serializable {
  */
 @Serializable
 data class DCQLMetaMsoMdocExtensions(
-
     /**
      * Specifies an allowed value for the doctype of the requested Verifiable Credential.
      * It MUST be a valid doctype identifier as defined
      */
-    @SerialName(OpenId4VPSpec.DCQL_MSO_MDOC_DOCTYPE_VALUE) @Required val doctypeValue: MsoMdocDocType,
-) : java.io.Serializable
+    @SerialName(OpenId4VPSpec.DCQL_MSO_MDOC_DOCTYPE_VALUE) val doctypeValue: MsoMdocDocType?,
+)
+
+@Serializable
+@JvmInline
+value class MsoMdocNamespace(val value: String) {
+    init {
+        require(value.isNotBlank()) { "Namespace must not be blank" }
+    }
+
+    override fun toString(): String = value
+}
+
+@Serializable
+@JvmInline
+value class MsoMdocClaimName(val value: String) {
+    init {
+        require(value.isNotBlank()) { "Claim name must not be blank" }
+    }
+
+    override fun toString(): String = value
+}
 
 /**
  * The following are ISO mdoc specific parameters to be used in a [Claims Query][ClaimsQuery]
  */
-interface MsoMdocClaimsQueryExtension : java.io.Serializable {
+interface MsoMdocClaimsQueryExtension {
 
     /**
-     * OPTIONAL. A boolean that is equivalent to IntentToRetain variable defined in Section 8.3.2.1.2.1 of [ISO.18013-5].
+     * Required if the Credential Format is based on the mdoc format.
+     * Must not be present otherwise.
+     * The namespace of the data element within the mdoc
      */
-    @SerialName(OpenId4VPSpec.DCQL_MSO_MDOC_INTENT_TO_RETAIN)
-    val intentToRetain: Boolean?
+    @SerialName(OpenId4VPSpec.DCQL_MSO_MDOC_NAMESPACE)
+    val namespace: MsoMdocNamespace?
+
+    /**
+     * REQUIRED if the Credential Format is based on mdoc format
+     * Must not be present otherwise.
+     * Specifies the data element identifier of the data element
+     * within the provided [namespace] in the mdoc
+     */
+    @SerialName(OpenId4VPSpec.DCQL_MSO_MDOC_CLAIM_NAME)
+    val claimName: MsoMdocClaimName?
 }
 
 internal object DCQLId {

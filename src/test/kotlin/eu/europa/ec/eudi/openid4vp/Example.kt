@@ -16,23 +16,26 @@
 package eu.europa.ec.eudi.openid4vp
 
 import com.nimbusds.jose.*
-import com.nimbusds.jose.crypto.ECDSASigner
+import com.nimbusds.jose.crypto.RSASSASigner
 import com.nimbusds.jose.jwk.Curve
-import com.nimbusds.jose.jwk.ECKey
 import com.nimbusds.jose.jwk.RSAKey
 import com.nimbusds.jose.util.Base64URL
 import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.SignedJWT
 import com.nimbusds.openid.connect.sdk.Nonce
 import com.nimbusds.openid.connect.sdk.claims.IDTokenClaimsSet
-import eu.europa.ec.eudi.openid4vp.SupportedClientIdPrefix.Preregistered
-import eu.europa.ec.eudi.openid4vp.SupportedClientIdPrefix.X509SanDns
+import eu.europa.ec.eudi.openid4vp.SupportedClientIdScheme.Preregistered
+import eu.europa.ec.eudi.openid4vp.SupportedClientIdScheme.X509SanDns
 import eu.europa.ec.eudi.openid4vp.internal.base64UrlNoPadding
 import eu.europa.ec.eudi.openid4vp.internal.jsonSupport
+import eu.europa.ec.eudi.prex.*
 import io.ktor.client.*
 import io.ktor.client.call.*
+import io.ktor.client.engine.okhttp.*
+import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.request.*
 import io.ktor.http.*
+import io.ktor.serialization.kotlinx.json.*
 import kotlinx.coroutines.*
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -41,9 +44,14 @@ import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.time.Clock
 import java.util.*
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 import eu.europa.ec.eudi.openid4vp.dcql.DCQL as DCQLQuery
 
 /**
@@ -51,12 +59,6 @@ import eu.europa.ec.eudi.openid4vp.dcql.DCQL as DCQLQuery
  * https://github.com/eu-digital-identity-wallet/eudi-srv-web-verifier-endpoint-23220-4-kt
  */
 fun main(): Unit = runBlocking {
-    createHttpClient(enableLogging = true).use { httpClient ->
-        httpClient.program()
-    }
-}
-
-suspend fun HttpClient.program() {
     val verifierApi = URL("https://dev.verifier-backend.eudiw.dev")
     val walletKeyPair = SiopIdTokenBuilder.randomKey()
     val wallet = Wallet(
@@ -66,7 +68,6 @@ suspend fun HttpClient.program() {
             Preregistered(Verifier.asPreregisteredClient(verifierApi)),
             X509SanDns(TrustAnyX509),
         ),
-        httpClient = this@program,
     )
 
     suspend fun runUseCase(transaction: Transaction) = coroutineScope {
@@ -85,14 +86,17 @@ suspend fun HttpClient.program() {
     }
 
     runUseCase(Transaction.SIOP)
+    runUseCase(Transaction.MsoMdocPidPresentationExchange)
     runUseCase(Transaction.MsoMdocPidDcql)
+    runUseCase(Transaction.SdJwtVcPidPresentationExchange)
     runUseCase(Transaction.SdJwtVcPidDcql)
 }
 
 @Serializable
 data class WalletResponse(
     @SerialName("id_token") val idToken: String? = null,
-    @SerialName("vp_token") val vpToken: JsonObject? = null,
+    @SerialName("vp_token") val vpToken: JsonArray? = null,
+    @SerialName("presentation_submission") val presentationSubmission: PresentationSubmission? = null,
     @SerialName("error") val error: String? = null,
 )
 
@@ -124,6 +128,7 @@ class Verifier private constructor(
 
         walletResponse.idTokenClaimSet(walletPublicKey)?.also { verifierPrintln("Got id_token with payload $it") }
         walletResponse.vpToken?.also { verifierPrintln("Got vp_token with payload $it") }
+        walletResponse.presentationSubmission?.also { verifierPrintln("Got presentation_submission with payload $it") }
         return walletResponse
     }
 
@@ -189,8 +194,14 @@ class Verifier private constructor(
             val request = buildJsonObject {
                 put("type", "vp_token")
                 put("nonce", nonce)
-                put("dcql_query", jsonSupport.encodeToJsonElement(presentationQuery.query))
+                when (presentationQuery) {
+                    is Transaction.PresentationQuery.PresentationExchange ->
+                        put("presentation_definition", jsonSupport.encodeToJsonElement(presentationQuery.presentationDefinition))
+                    is Transaction.PresentationQuery.DCQL ->
+                        put("dcql_query", jsonSupport.encodeToJsonElement(presentationQuery.query))
+                }
                 put("response_mode", "direct_post.jwt")
+                put("presentation_definition_mode", "by_reference")
                 put("jar_mode", "by_reference")
                 put("wallet_response_redirect_uri_template", "https://foo?response_code={RESPONSE_CODE}")
                 if (!transactionData.isNullOrEmpty()) {
@@ -247,8 +258,10 @@ sealed interface Transaction {
             is OpenId4VP -> "OpenId4Vp"
         }
 
-    @JvmInline
-    value class PresentationQuery(val query: DCQLQuery)
+    sealed interface PresentationQuery {
+        data class PresentationExchange(val presentationDefinition: PresentationDefinition) : PresentationQuery
+        data class DCQL(val query: DCQLQuery) : PresentationQuery
+    }
 
     data object SIOP : Transaction
     data class OpenId4VP(
@@ -263,23 +276,44 @@ sealed interface Transaction {
     }
 
     companion object {
-        val MsoMdocPidDcql = OpenId4VP(
-            PresentationQuery(
-                jsonSupport.decodeFromString<DCQLQuery>(loadResource("/example/mso_mdoc-pid-dcql-query.json")),
+        val MsoMdocPidPresentationExchange = OpenId4VP(
+            PresentationQuery.PresentationExchange(
+                jsonSupport.decodeFromString(loadResource("/example/mso_mdoc-pid-presentation-definition.json")),
             ),
         )
 
-        val SdJwtVcPidDcql = run {
-            val dcql = jsonSupport.decodeFromString<DCQLQuery>(loadResource("/example/sd-jwt-vc-pid-dcql-query.json"))
-            val queryId = dcql.credentials.ids.first()
-            val transactionData = TransactionData.sdJwtVc(
+        val MsoMdocPidDcql = OpenId4VP(
+            PresentationQuery.DCQL(
+                jsonSupport.decodeFromString(loadResource("/example/mso_mdoc-pid-dcql-query.json")),
+            ),
+        )
+
+        val SdJwtVcPidPresentationExchange = run {
+            val presentationDefinition = jsonSupport.decodeFromString<PresentationDefinition>(
+                loadResource("/example/sd-jwt-vc-pid-presentation-definition.json"),
+            )
+            val inputDescriptorId = presentationDefinition.inputDescriptors.first().id
+            val transactionData = TransactionData(
                 TransactionDataType("eu.europa.ec.eudi.family-name-presentation"),
-                listOf(queryId),
+                listOf(TransactionDataCredentialId(inputDescriptorId.value)),
             ) {
                 put("purpose", "We must verify your Family Name")
             }
 
-            OpenId4VP(PresentationQuery(dcql), listOf(transactionData))
+            OpenId4VP(PresentationQuery.PresentationExchange(presentationDefinition), listOf(transactionData))
+        }
+
+        val SdJwtVcPidDcql = run {
+            val dcql = jsonSupport.decodeFromString<DCQLQuery>(loadResource("/example/sd-jwt-vc-pid-dcql-query.json"))
+            val queryId = dcql.credentials.first().id
+            val transactionData = TransactionData(
+                TransactionDataType("eu.europa.ec.eudi.family-name-presentation"),
+                listOf(TransactionDataCredentialId(queryId.value)),
+            ) {
+                put("purpose", "We must verify your Family Name")
+            }
+
+            OpenId4VP(PresentationQuery.DCQL(dcql), listOf(transactionData))
         }
     }
 }
@@ -296,14 +330,13 @@ private class Wallet(
     private val holder: HolderInfo,
     private val walletConfig: SiopOpenId4VPConfig,
     private val walletKeyPair: RSAKey,
-    private val httpClient: HttpClient,
 ) {
 
     val pubKey: RSAKey
         get() = walletKeyPair.toPublicJWK()
 
     private val siopOpenId4Vp: SiopOpenId4Vp by lazy {
-        SiopOpenId4Vp(walletConfig, httpClient)
+        SiopOpenId4Vp(walletConfig) { createHttpClient() }
     }
 
     suspend fun handle(uri: URI): DispatchOutcome {
@@ -353,22 +386,62 @@ private class Wallet(
     }
 
     private fun handleOpenId4VP(request: ResolvedRequestObject.OpenId4VPAuthorization): Consensus {
-        val query = request.query
-        check(1 == query.credentials.value.size) { "found more than 1 credentials" }
-        val credential = query.credentials.value.first()
-        val verifiablePresentation = when (val format = credential.format.value) {
-            "mso_mdoc" -> VerifiablePresentation.Generic(loadResource("/example/mso_mdoc_pid-deviceresponse.txt"))
-            "dc+sd-jwt" -> prepareSdJwtVcVerifiablePresentation(request.client, request.nonce, request.transactionData)
-            else -> error("unsupported format $format")
-        }
+        return when (val presentationQuery = request.presentationQuery) {
+            is PresentationQuery.ByPresentationDefinition -> {
+                val presentationDefinition = presentationQuery.value
+                check(1 == presentationDefinition.inputDescriptors.size) { "found more than 1 input descriptors" }
+                val inputDescriptor = presentationDefinition.inputDescriptors.first()
+                val requestedFormats =
+                    checkNotNull(
+                        inputDescriptor.format?.jsonObject()?.keys
+                            ?: presentationDefinition.format?.jsonObject()?.keys,
+                    ) { "formats not defined" }
+                check(1 == requestedFormats.size) { "found more than 1 formats" }
 
-        return Consensus.PositiveConsensus.VPTokenConsensus(
-            verifiablePresentations = VerifiablePresentations(
-                value = mapOf(
-                    credential.id to listOf(verifiablePresentation),
-                ),
-            ),
-        )
+                val format = requestedFormats.first()
+                val verifiablePresentation = when (format) {
+                    "mso_mdoc" -> VerifiablePresentation.Generic(loadResource("/example/mso_mdoc_pid-deviceresponse.txt"))
+                    "vc+sd-jwt" -> prepareSdJwtVcVerifiablePresentation(request.client, request.nonce, request.transactionData)
+                    else -> error("unsupported format $format")
+                }
+
+                Consensus.PositiveConsensus.VPTokenConsensus(
+                    vpContent = VpContent.PresentationExchange(
+                        verifiablePresentations = listOf(verifiablePresentation),
+                        presentationSubmission = PresentationSubmission(
+                            id = Id(UUID.randomUUID().toString()),
+                            definitionId = presentationDefinition.id,
+                            listOf(
+                                DescriptorMap(
+                                    id = inputDescriptor.id,
+                                    format = format,
+                                    path = JsonPath.jsonPath("$")!!,
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+            }
+            is PresentationQuery.ByDigitalCredentialsQuery -> {
+                val query = presentationQuery.value
+                check(1 == query.credentials.size) { "found more than 1 credentials" }
+                val credential = query.credentials.first()
+
+                val verifiablePresentation = when (val format = credential.format.value) {
+                    "mso_mdoc" -> VerifiablePresentation.Generic(loadResource("/example/mso_mdoc_pid-deviceresponse.txt"))
+                    "vc+sd-jwt" -> prepareSdJwtVcVerifiablePresentation(request.client, request.nonce, request.transactionData)
+                    else -> error("unsupported format $format")
+                }
+
+                Consensus.PositiveConsensus.VPTokenConsensus(
+                    vpContent = VpContent.DCQL(
+                        verifiablePresentations = mapOf(
+                            credential.id to verifiablePresentation,
+                        ),
+                    ),
+                )
+            }
+        }
     }
 
     private fun prepareSdJwtVcVerifiablePresentation(
@@ -377,18 +450,19 @@ private class Wallet(
         transactionData: List<TransactionData>?,
     ): VerifiablePresentation.Generic {
         val sdJwtVc = loadResource("/example/sd-jwt-vc-pid.txt")
-        val holderKey = ECKey.parse(loadResource("/example/sd-jwt-vc-pid-key.json"))
-        check(holderKey.isPrivate) { "a private key is required" }
-
         val sdHash = run {
-            val digest = MessageDigest.getInstance("SHA-256")
+            val digest = MessageDigest.getInstance("SHA3-256")
             digest.update(sdJwtVc.encodeToByteArray())
             base64UrlNoPadding.encode(digest.digest())
         }
         val keyBindingJwt = run {
-            val header = JWSHeader.Builder(JWSAlgorithm.ES256)
+            val key = RSAKey.parse(loadResource("/example/sd-jwt-vc-pid-key.json"))
+                .also {
+                    check(it.isPrivate) { "a private key is required" }
+                }
+            val header = JWSHeader.Builder(JWSAlgorithm.RS256)
                 .type(JOSEObjectType("kb+jwt"))
-                .keyID(holderKey.keyID)
+                .keyID(key.keyID)
                 .build()
             val claims = JWTClaimsSet.Builder()
                 .audience(audience.id.clientId)
@@ -397,7 +471,7 @@ private class Wallet(
                 .claim("sd_hash", sdHash)
                 .apply {
                     if (!transactionData.isNullOrEmpty()) {
-                        check(transactionData.all { it is TransactionData.SdJwtVc && HashAlgorithm.SHA_256 in it.hashAlgorithmsOrDefault })
+                        check(transactionData.all { HashAlgorithm.SHA_256 in it.hashAlgorithms })
 
                         val transactionDataHashes = transactionData.map {
                             val digest = MessageDigest.getInstance("SHA-256")
@@ -410,7 +484,7 @@ private class Wallet(
                     }
                 }
                 .build()
-            SignedJWT(header, claims).apply { sign(ECDSASigner(holderKey)) }
+            SignedJWT(header, claims).apply { sign(RSASSASigner(key)) }
         }
         return VerifiablePresentation.Generic("$sdJwtVc${keyBindingJwt.serialize()}")
     }
@@ -425,18 +499,45 @@ private val TrustAnyX509: (List<X509Certificate>) -> Boolean = { _ ->
     true
 }
 
-private fun walletConfig(vararg supportedClientIdPrefix: SupportedClientIdPrefix) =
+private fun createHttpClient(): HttpClient = HttpClient(OkHttp) {
+    engine {
+        config {
+            sslSocketFactory(SslSettings.sslContext().socketFactory, SslSettings.trustManager())
+            hostnameVerifier(SslSettings.hostNameVerifier())
+        }
+    }
+    install(ContentNegotiation) { json() }
+
+    expectSuccess = true
+}
+
+object SslSettings {
+
+    fun sslContext(): SSLContext {
+        val sslContext = SSLContext.getInstance("TLS")
+        sslContext.init(null, arrayOf(trustManager()), SecureRandom())
+        return sslContext
+    }
+
+    fun hostNameVerifier(): HostnameVerifier = TrustAllHosts
+    fun trustManager(): X509TrustManager = TrustAllCerts as X509TrustManager
+
+    private var TrustAllCerts: TrustManager = object : X509TrustManager {
+        override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+        override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+        override fun getAcceptedIssuers(): Array<X509Certificate> {
+            return arrayOf()
+        }
+    }
+    private val TrustAllHosts: HostnameVerifier = HostnameVerifier { _, _ -> true }
+}
+
+private fun walletConfig(vararg supportedClientIdScheme: SupportedClientIdScheme) =
     SiopOpenId4VPConfig(
         vpConfiguration = VPConfiguration(
-            vpFormatsSupported = VpFormatsSupported(
-                VpFormatsSupported.SdJwtVc.HAIP,
-                VpFormatsSupported.MsoMdoc(
-                    issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                    deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                ),
-            ),
+            vpFormats = VpFormats(VpFormat.SdJwtVc.ES256, VpFormat.MsoMdoc.ES256),
             supportedTransactionDataTypes = listOf(
-                SupportedTransactionDataType.SdJwtVc(
+                SupportedTransactionDataType(
                     TransactionDataType("eu.europa.ec.eudi.family-name-presentation"),
                     setOf(HashAlgorithm.SHA_256),
                 ),
@@ -454,11 +555,11 @@ private fun walletConfig(vararg supportedClientIdPrefix: SupportedClientIdPrefix
                 ),
             ),
         ),
-        responseEncryptionConfiguration = ResponseEncryptionConfiguration.Supported(
+        jarmConfiguration = JarmConfiguration.Encryption(
             supportedAlgorithms = listOf(JWEAlgorithm.ECDH_ES),
-            supportedMethods = listOf(EncryptionMethod.A128GCM),
+            supportedMethods = listOf(EncryptionMethod.A128CBC_HS256, EncryptionMethod.A256GCM),
         ),
-        supportedClientIdPrefixes = supportedClientIdPrefix,
+        supportedClientIdSchemes = supportedClientIdScheme,
         clock = Clock.systemDefaultZone(),
     )
 

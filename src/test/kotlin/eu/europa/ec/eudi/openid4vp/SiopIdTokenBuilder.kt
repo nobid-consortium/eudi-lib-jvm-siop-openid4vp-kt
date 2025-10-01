@@ -36,6 +36,7 @@ import com.nimbusds.oauth2.sdk.id.Audience
 import com.nimbusds.oauth2.sdk.id.Issuer
 import com.nimbusds.oauth2.sdk.id.Subject
 import com.nimbusds.openid.connect.sdk.claims.IDTokenClaimsSet
+import java.io.Serializable
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
@@ -45,11 +46,11 @@ import java.util.*
 data class HolderInfo(
     val email: String,
     val name: String,
-) : java.io.Serializable
+) : Serializable
 
 object SiopIdTokenBuilder {
 
-    fun decodeAndVerify(jwt: String, walletPubKey: RSAKey): Result<IDTokenClaimsSet> = runCatchingCancellable {
+    fun decodeAndVerify(jwt: String, walletPubKey: RSAKey): Result<IDTokenClaimsSet> = runCatching {
         val jwtProcessor = DefaultJWTProcessor<SecurityContext>().also {
             it.jwsTypeVerifier = DefaultJOSEObjectTypeVerifier(JOSEObjectType.JWT)
             val jwsAlg = JWSAlgorithm.RS256
@@ -75,7 +76,7 @@ object SiopIdTokenBuilder {
         rsaJWK: RSAKey,
         clock: Clock = Clock.systemDefaultZone(),
     ): String {
-        fun sign(claimSet: IDTokenClaimsSet): Result<JWT> = runCatchingCancellable {
+        fun sign(claimSet: IDTokenClaimsSet): Result<JWT> = runCatching {
             val header = JWSHeader.Builder(JWSAlgorithm.RS256)
                 .keyID(rsaJWK.keyID)
                 .type(JOSEObjectType.JWT)

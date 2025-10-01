@@ -2,7 +2,7 @@ import org.jetbrains.dokka.DokkaConfiguration
 import org.jetbrains.dokka.gradle.DokkaTask
 import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
 import org.owasp.dependencycheck.gradle.extension.DependencyCheckExtension
-import java.net.URI
+import java.net.URL
 
 object Meta {
     const val BASE_URL = "https://github.com/eu-digital-identity-wallet/eudi-lib-jvm-siop-openid4vp-kt"
@@ -30,7 +30,9 @@ repositories {
 }
 
 dependencies {
+    api(libs.presentation.exchange)
     api(libs.nimbus.oauth2.oidc.sdk)
+    implementation(libs.uri.kmp)
     api(libs.ktor.client.core)
     api(libs.ktor.client.content.negotiation)
     api(libs.ktor.client.serialization)
@@ -42,9 +44,7 @@ dependencies {
     testImplementation(libs.ktor.server.test.host)
     testImplementation(libs.ktor.server.content.negotiation)
     testImplementation(libs.ktor.client.mock)
-    testImplementation(libs.ktor.client.logging)
     testImplementation(libs.fasterxml.jackson.module.kotlin)
-    testImplementation(libs.logback.classic)
     testImplementation(libs.tink) {
         because("Enable usage of EncryptionMethod XC20P in Example")
     }
@@ -60,7 +60,7 @@ kotlin {
         vendor = JvmVendorSpec.ADOPTIUM
     }
     compilerOptions {
-        apiVersion = KotlinVersion.KOTLIN_2_1
+        apiVersion = KotlinVersion.KOTLIN_2_0
         optIn = listOf(
             "kotlinx.serialization.ExperimentalSerializationApi",
             "kotlin.contracts.ExperimentalContracts",
@@ -112,7 +112,7 @@ tasks.withType<DokkaTask>().configureEach {
 
             documentedVisibilities.set(setOf(DokkaConfiguration.Visibility.PUBLIC, DokkaConfiguration.Visibility.PROTECTED))
 
-            val remoteSourceUrl = System.getenv()["GIT_REF_NAME"]?.let { URI("${Meta.BASE_URL}/tree/$it/src").toURL() }
+            val remoteSourceUrl = System.getenv()["GIT_REF_NAME"]?.let { URL("${Meta.BASE_URL}/tree/$it/src") }
             remoteSourceUrl
                 ?.let {
                     sourceLink {

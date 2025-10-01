@@ -16,45 +16,45 @@
 package eu.europa.ec.eudi.openid4vp
 
 import eu.europa.ec.eudi.openid4vp.Client.*
-import eu.europa.ec.eudi.openid4vp.dcql.CredentialQueryIds
+import eu.europa.ec.eudi.openid4vp.ResolvedRequestObject.OpenId4VPAuthorization
+import eu.europa.ec.eudi.openid4vp.ResolvedRequestObject.SiopOpenId4VPAuthentication
 import eu.europa.ec.eudi.openid4vp.dcql.DCQL
-import eu.europa.ec.eudi.openid4vp.dcql.QueryId
 import eu.europa.ec.eudi.openid4vp.internal.*
 import eu.europa.ec.eudi.openid4vp.internal.request.RequestUriMethod
+import eu.europa.ec.eudi.prex.PresentationDefinition
 import kotlinx.io.bytestring.decodeToByteString
 import kotlinx.io.bytestring.decodeToString
-import kotlinx.serialization.Required
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.asn1.x500.style.BCStyle
+import java.io.Serializable
 import java.net.URI
 import java.security.cert.X509Certificate
 
 /**
  * Represents an OAuth2 RP that submitted an Authorization Request.
  */
-sealed interface Client : java.io.Serializable {
+sealed interface Client : Serializable {
 
     data class Preregistered(val clientId: OriginalClientId, val legalName: String) : Client
     data class RedirectUri(val clientId: URI) : Client
-    data class DecentralizedIdentifier(val clientId: URI) : Client
-    data class VerifierAttestation(val clientId: OriginalClientId) : Client
     data class X509SanDns(val clientId: OriginalClientId, val cert: X509Certificate) : Client
-    data class X509Hash(val clientId: OriginalClientId, val cert: X509Certificate) : Client
+    data class X509SanUri(val clientId: URI, val cert: X509Certificate) : Client
+    data class DIDClient(val clientId: URI) : Client
+    data class Attested(val clientId: OriginalClientId) : Client
 
     /**
-     * The id of the client prefixed with the client id prefix.
+     * The id of the client prefixed with the client id scheme.
      */
     val id: VerifierId
         get() = when (this) {
-            is Preregistered -> VerifierId(ClientIdPrefix.PreRegistered, clientId)
-            is RedirectUri -> VerifierId(ClientIdPrefix.RedirectUri, clientId.toString())
-            is DecentralizedIdentifier -> VerifierId(ClientIdPrefix.DecentralizedIdentifier, clientId.toString())
-            is VerifierAttestation -> VerifierId(ClientIdPrefix.VerifierAttestation, clientId)
-            is X509SanDns -> VerifierId(ClientIdPrefix.X509SanDns, clientId)
-            is X509Hash -> VerifierId(ClientIdPrefix.X509Hash, clientId)
+            is Preregistered -> VerifierId(ClientIdScheme.PreRegistered, clientId)
+            is RedirectUri -> VerifierId(ClientIdScheme.RedirectUri, clientId.toString())
+            is X509SanDns -> VerifierId(ClientIdScheme.X509_SAN_DNS, clientId)
+            is X509SanUri -> VerifierId(ClientIdScheme.X509_SAN_URI, clientId.toString())
+            is DIDClient -> VerifierId(ClientIdScheme.DID, clientId.toString())
+            is Attested -> VerifierId(ClientIdScheme.VERIFIER_ATTESTATION, clientId)
         }
 }
 
@@ -78,173 +78,130 @@ fun Client.legalName(legalName: X509Certificate.() -> String? = X509Certificate:
     return when (this) {
         is Preregistered -> this.legalName
         is RedirectUri -> null
-        is DecentralizedIdentifier -> null
-        is VerifierAttestation -> null
         is X509SanDns -> cert.legalName()
-        is X509Hash -> cert.legalName()
+        is X509SanUri -> cert.legalName()
+        is DIDClient -> null
+        is Attested -> null
     }
 }
-
-typealias Base64UrlSafe = String
 
 /**
  * Represents resolved (i.e., supported by the Wallet) Transaction Data.
  *
- * @property value the Base64 Url-Safe encoded value of this Transaction Data
  * @property json this Transaction Data as a generic JsonObject
  * @property type the type of the Transaction Data
  * @property credentialIds identifiers of the requested Credentials this Transaction Data is applicable to
+ * @property hashAlgorithms Hash Algorithms with which the Hash of this Transaction Data can be calculated
  */
-sealed interface TransactionData : java.io.Serializable {
-    val value: Base64UrlSafe
-    val json: JsonObject
+data class TransactionData private constructor(val value: String) : Serializable {
+
+    val json: JsonObject by lazy {
+        decode(value)
+    }
+
+    init {
+        json.type()
+        json.hashAlgorithms()
+        json.credentialIds()
+    }
+
     val type: TransactionDataType
-    val credentialIds: List<QueryId>
+        get() = json.type()
+
+    val credentialIds: List<TransactionDataCredentialId>
+        get() = json.credentialIds()
+
+    val hashAlgorithms: List<HashAlgorithm>
+        get() = json.hashAlgorithms()
 
     companion object {
-        private fun decode(value: Base64UrlSafe): JsonObject {
-            val decoded = base64UrlNoPadding.decodeToByteString(value)
+
+        private val DefaultHashAlgorithm: HashAlgorithm get() = HashAlgorithm.SHA_256
+        private fun decode(s: String): JsonObject {
+            val decoded = base64UrlNoPadding.decodeToByteString(s)
             return jsonSupport.decodeFromString(decoded.decodeToString())
         }
 
+        internal fun parse(s: String): Result<TransactionData> = runCatching {
+            TransactionData(s)
+        }
+
         private fun JsonObject.type(): TransactionDataType =
-            requiredString(OpenId4VPSpec.TRANSACTION_DATA_TYPE).let(::TransactionDataType)
+            TransactionDataType(requiredString(OpenId4VPSpec.TRANSACTION_DATA_TYPE))
 
-        private fun JsonObject.credentialIds(): List<QueryId> =
-            requiredStringArray(OpenId4VPSpec.TRANSACTION_DATA_CREDENTIAL_IDS).map(::QueryId)
+        private fun JsonObject.hashAlgorithms(): List<HashAlgorithm> =
+            optionalStringArray(OpenId4VPSpec.TRANSACTION_DATA_HASH_ALGORITHMS)
+                ?.map { HashAlgorithm(it) }
+                ?: listOf(DefaultHashAlgorithm)
 
-        private fun JsonObject.typeAndCredentialIds(): Pair<TransactionDataType, List<QueryId>> = type() to credentialIds()
+        private fun JsonObject.credentialIds(): List<TransactionDataCredentialId> =
+            requiredStringArray(OpenId4VPSpec.TRANSACTION_DATA_CREDENTIAL_IDS).map { TransactionDataCredentialId(it) }
 
-        fun parse(value: Base64UrlSafe, query: DCQL): Result<TransactionData> = runCatchingCancellable {
-            val json = decode(value)
+        private fun TransactionData.isSupported(supportedTypes: List<SupportedTransactionDataType>) {
+            val type = this.type
+            val supportedType = supportedTypes.firstOrNull { it.type == type }
+            requireNotNull(supportedType) { "Unsupported transaction_data '${OpenId4VPSpec.TRANSACTION_DATA_TYPE}': '$type'" }
 
-            // verify required properties are present
-            val (_, credentialIds) = json.typeAndCredentialIds()
-
-            val requestedCredentialIds = query.credentials.ids.toSet()
-            require(requestedCredentialIds.containsAll(credentialIds)) {
-                "Invalid Transaction Data '${OpenId4VPSpec.TRANSACTION_DATA_CREDENTIAL_IDS}': '$credentialIds'"
-            }
-
-            val credentialFormats = query.credentials.value.filter { it.id in credentialIds }.map { it.format }.toSet()
-            require(1 == credentialFormats.size) {
-                "Transaction Data must refer to Credentials that use the same Format"
-            }
-
-            val format = credentialFormats.first()
-            when (format) {
-                Format.SdJwtVc -> SdJwtVc(value)
-                else -> throw IllegalArgumentException("Unsupported Transaction Data Format '$format'")
+            val hashAlgorithms = hashAlgorithms.toSet()
+            val supportedHashAlgorithms = supportedType.hashAlgorithms
+            require(supportedHashAlgorithms.intersect(hashAlgorithms).isNotEmpty()) {
+                "Unsupported '${OpenId4VPSpec.TRANSACTION_DATA_HASH_ALGORITHMS}': '$hashAlgorithms'"
             }
         }
 
-        fun sdJwtVc(
+        private fun TransactionData.hasCorrectIds(query: PresentationQuery) {
+            // [customization Sparkasse]
+            // reason: Disabled verification for compliancy with Sparkasse
+            /*
+            val requestedCredentialIds = query.requestedCredentialIds()
+            require(requestedCredentialIds.containsAll(credentialIds)) {
+                "Invalid '${OpenId4VPSpec.TRANSACTION_DATA_CREDENTIAL_IDS}': '$credentialIds'"
+            }
+             */
+        }
+
+        private fun PresentationQuery.requestedCredentialIds(): List<TransactionDataCredentialId> =
+            when (this) {
+                is PresentationQuery.ByPresentationDefinition ->
+                    value.inputDescriptors.map { TransactionDataCredentialId(it.id.value) }
+
+                is PresentationQuery.ByDigitalCredentialsQuery ->
+                    value.credentials.map { TransactionDataCredentialId(it.id.value) }
+            }
+
+        internal operator fun invoke(
             type: TransactionDataType,
-            credentialIds: List<QueryId>,
+            credentialIds: List<TransactionDataCredentialId>,
             hashAlgorithms: List<HashAlgorithm>? = null,
             builder: JsonObjectBuilder.() -> Unit = {},
-        ): SdJwtVc = SdJwtVc(type, credentialIds, hashAlgorithms, builder)
-    }
-
-    /**
-     * Represents resolved (i.e., supported by the Wallet) SD-JWT VC Transaction Data.
-     *
-     * @property hashAlgorithms Hash Algorithms with which the Hash of this Transaction Data can be calculated
-     */
-    data class SdJwtVc internal constructor(override val value: Base64UrlSafe) : TransactionData {
-        override val json: JsonObject by lazy { decode(value) }
-        override val type: TransactionDataType get() = json.type()
-        override val credentialIds: List<QueryId> get() = json.credentialIds()
-        val hashAlgorithms: List<HashAlgorithm>? get() = json.hashAlgorithms()
-        val hashAlgorithmsOrDefault: List<HashAlgorithm> get() = hashAlgorithms ?: listOf(DefaultHashAlgorithm)
-
-        init {
-            require(credentialIds.isNotEmpty()) {
-                "Transaction Data '${OpenId4VPSpec.TRANSACTION_DATA_CREDENTIAL_IDS}' must not be empty'"
-            }
-
-            hashAlgorithms?.let {
-                require(it.isNotEmpty()) { "Transaction Data '${OpenId4VPSpec.TRANSACTION_DATA_HASH_ALGORITHMS}' must not be empty" }
-            }
-        }
-
-        companion object {
-            private val DefaultHashAlgorithm: HashAlgorithm get() = HashAlgorithm.SHA_256
-
-            private fun JsonObject.hashAlgorithms(): List<HashAlgorithm>? =
-                optionalStringArray(OpenId4VPSpec.TRANSACTION_DATA_HASH_ALGORITHMS)?.map(::HashAlgorithm)
-
-            operator fun invoke(
-                type: TransactionDataType,
-                credentialIds: List<QueryId>,
-                hashAlgorithms: List<HashAlgorithm>? = null,
-                builder: JsonObjectBuilder.() -> Unit = {},
-            ): SdJwtVc {
-                val json = buildJsonObject {
-                    builder()
-
-                    put(OpenId4VPSpec.TRANSACTION_DATA_TYPE, type.value)
-                    putJsonArray(OpenId4VPSpec.TRANSACTION_DATA_CREDENTIAL_IDS) {
-                        credentialIds.forEach { add(it.value) }
-                    }
-                    if (!hashAlgorithms.isNullOrEmpty()) {
-                        putJsonArray(OpenId4VPSpec.TRANSACTION_DATA_HASH_ALGORITHMS) {
-                            hashAlgorithms.forEach { add(it.name) }
-                        }
+        ): TransactionData {
+            val json = buildJsonObject {
+                put(OpenId4VPSpec.TRANSACTION_DATA_TYPE, type.value)
+                putJsonArray(OpenId4VPSpec.TRANSACTION_DATA_CREDENTIAL_IDS) {
+                    credentialIds.forEach { add(it.value) }
+                }
+                if (!hashAlgorithms.isNullOrEmpty()) {
+                    putJsonArray(OpenId4VPSpec.TRANSACTION_DATA_HASH_ALGORITHMS) {
+                        hashAlgorithms.forEach { add(it.name) }
                     }
                 }
-
-                val serialized = jsonSupport.encodeToString(json)
-                val base64 = base64UrlNoPadding.encode(serialized.encodeToByteArray())
-
-                return SdJwtVc(base64)
+                builder()
             }
-        }
-    }
-}
-
-@JvmInline
-value class VerifierInfo(val attestations: List<Attestation>) : java.io.Serializable {
-    init {
-        require(attestations.isNotEmpty())
-    }
-    override fun toString(): String = attestations.toString()
-
-    @Serializable
-    data class Attestation(
-        @SerialName(OpenId4VPSpec.VERIFIER_INFO_FORMAT) @Required val format: Format,
-        @SerialName(OpenId4VPSpec.VERIFIER_INFO_DATA) @Required val data: Data,
-        @SerialName(OpenId4VPSpec.VERIFIER_INFO_CREDENTIAL_IDS) val credentialIds: CredentialQueryIds? = null,
-    ) : java.io.Serializable {
-
-        @Serializable
-        @JvmInline
-        value class Format(val value: String) : java.io.Serializable {
-            init {
-                require(value.isNotEmpty())
-            }
-            override fun toString(): String = value
-
-            companion object {
-                val Jwt: Format get() = Format(OpenId4VPSpec.VERIFIER_INFO_FORMAT_JWT)
-            }
+            val serialized = jsonSupport.encodeToString(json)
+            val base64 = base64UrlNoPadding.encode(serialized.encodeToByteArray())
+            return TransactionData(base64)
         }
 
-        @Serializable
-        @JvmInline
-        value class Data(val value: JsonElement) : java.io.Serializable {
-            init {
-                require((value is JsonPrimitive && value.isString) || (value is JsonObject))
+        internal operator fun invoke(
+            s: String,
+            supportedTypes: List<SupportedTransactionDataType>,
+            query: PresentationQuery,
+        ): Result<TransactionData> = runCatching {
+            parse(s).getOrThrow().also {
+                it.isSupported(supportedTypes)
+                it.hasCorrectIds(query)
             }
-            override fun toString(): String = value.toString()
         }
-    }
-
-    companion object {
-        fun fromJson(json: JsonArray): Result<VerifierInfo> =
-            runCatchingCancellable {
-                VerifierInfo(jsonSupport.decodeFromJsonElement(json))
-            }
     }
 }
 
@@ -254,7 +211,7 @@ value class VerifierInfo(val attestations: List<Attestation>) : java.io.Serializ
  * a [OpenId4VP for vp_token][OpenId4VPAuthorization] or
  * a [SIOPv2 combined with OpenID4VP][SiopOpenId4VPAuthentication]
  */
-sealed interface ResolvedRequestObject : java.io.Serializable {
+sealed interface ResolvedRequestObject : Serializable {
 
     val client: Client
     val responseMode: ResponseMode
@@ -262,9 +219,10 @@ sealed interface ResolvedRequestObject : java.io.Serializable {
     val nonce: String
 
     /**
-     * The verifier's requirements, if any, for encrypting  the authorization response.
+     * The verifier's requirements, if any, for encrypting and/or signing the authorization
+     * response using JARM.
      */
-    val responseEncryptionSpecification: ResponseEncryptionSpecification?
+    val jarmRequirement: JarmRequirement?
 
     /**
      * SIOPv2 Authentication request for issuing an id_token
@@ -274,7 +232,7 @@ sealed interface ResolvedRequestObject : java.io.Serializable {
         override val responseMode: ResponseMode,
         override val state: String?,
         override val nonce: String,
-        override val responseEncryptionSpecification: ResponseEncryptionSpecification?,
+        override val jarmRequirement: JarmRequirement?,
         val idTokenType: List<IdTokenType>,
         val subjectSyntaxTypesSupported: List<SubjectSyntaxType>,
         val scope: Scope,
@@ -283,49 +241,47 @@ sealed interface ResolvedRequestObject : java.io.Serializable {
     /**
      * OpenId4VP Authorization request for presenting a vp_token
      *
-     * @param vpFormatsSupported Populated when client metadata are provided along with the request. It contains the formats
-     *   that both wallet and requester support. It is calculated by comparing wallet's configuration
-     *   (@see [SiopOpenId4VPConfig].vpConfiguration)and the formats passed in request's client metadata.
+     * @param vpFormats Populated when client metadata are provided along with the request or null otherwise. It is the list of formats
+     *   that both wallet and requester support. It is calculated by comparing wallet's configuration (@see [SiopOpenId4VPConfig].vpConfiguration)
+     *   and the formats passed in request's client metadata.
      */
     data class OpenId4VPAuthorization(
         override val client: Client,
         override val responseMode: ResponseMode,
         override val state: String?,
         override val nonce: String,
-        override val responseEncryptionSpecification: ResponseEncryptionSpecification?,
-        val vpFormatsSupported: VpFormatsSupported?,
-        val query: DCQL,
+        override val jarmRequirement: JarmRequirement?,
+        val vpFormats: VpFormats?,
+        val presentationQuery: PresentationQuery,
         val transactionData: List<TransactionData>?,
-        val verifierInfo: VerifierInfo?,
     ) : ResolvedRequestObject
 
     /**
      * OpenId4VP combined with SIOPv2 request for presenting an id_token & vp_token
      *
-     * @param vpFormatsSupported Populated when client metadata are provided along with the request. It contains the formats
-     *   that both wallet and requester support. It is calculated by comparing wallet's configuration
-     *   (@see [SiopOpenId4VPConfig].vpConfiguration) and the formats passed in request's client metadata.
+     * @param vpFormats Populated when client metadata are provided along with the request or null otherwise. It is the list of formats
+     *   that both wallet and requester support. It is calculated by comparing wallet's configuration (@see [SiopOpenId4VPConfig].vpConfiguration)
+     *   and the formats passed in request's client metadata.
      */
     data class SiopOpenId4VPAuthentication(
         override val client: Client,
         override val responseMode: ResponseMode,
         override val state: String?,
         override val nonce: String,
-        override val responseEncryptionSpecification: ResponseEncryptionSpecification?,
-        val vpFormatsSupported: VpFormatsSupported?,
+        override val jarmRequirement: JarmRequirement?,
+        val vpFormats: VpFormats?,
         val idTokenType: List<IdTokenType>,
         val subjectSyntaxTypesSupported: List<SubjectSyntaxType>,
         val scope: Scope,
-        val query: DCQL,
+        val presentationQuery: PresentationQuery,
         val transactionData: List<TransactionData>?,
-        val verifierInfo: VerifierInfo?,
     ) : ResolvedRequestObject
 }
 
 /**
  * Errors that can occur while validating and resolving an authorization request
  */
-sealed interface AuthorizationRequestError : java.io.Serializable
+sealed interface AuthorizationRequestError : Serializable
 
 data class HttpError(val cause: Throwable) : AuthorizationRequestError
 
@@ -380,12 +336,14 @@ sealed interface RequestValidationError : AuthorizationRequestError {
         private fun readResolve(): Any = InvalidClientId
     }
 
-    data class InvalidDigitalCredentialsQuery(val cause: Throwable) : RequestValidationError
+    data class InvalidPresentationDefinition(val cause: Throwable) : RequestValidationError
 
-    data object UnsupportedQueryFormats : RequestValidationError {
+    data object InvalidPresentationDefinitionUri : RequestValidationError {
         @Suppress("unused")
-        private fun readResolve(): Any = UnsupportedQueryFormats
+        private fun readResolve(): Any = InvalidPresentationDefinitionUri
     }
+
+    data class InvalidDigitalCredentialsQuery(val cause: Throwable) : RequestValidationError
 
     data object InvalidRedirectUri : RequestValidationError {
         @Suppress("unused")
@@ -432,9 +390,9 @@ sealed interface RequestValidationError : AuthorizationRequestError {
         private fun readResolve(): Any = MissingClientId
     }
 
-    data object UnsupportedClientIdPrefix : RequestValidationError {
+    data object UnsupportedClientIdScheme : RequestValidationError {
         @Suppress("unused")
-        private fun readResolve(): Any = UnsupportedClientIdPrefix
+        private fun readResolve(): Any = UnsupportedClientIdScheme
     }
 
     data class UnsupportedClientMetaData(val value: String) : RequestValidationError
@@ -471,23 +429,31 @@ sealed interface RequestValidationError : AuthorizationRequestError {
         private fun readResolve(): Any = IdTokenEncryptionMethodMissing
     }
 
-    data class InvalidClientIdPrefix(val value: String) : RequestValidationError
+    data class InvalidClientIdScheme(val value: String) : RequestValidationError
 
     data class InvalidIdTokenType(val value: String) : RequestValidationError
 
     data class DIDResolutionFailed(val didUrl: String) : RequestValidationError
-
-    data class InvalidVerifierInfo(val reason: String) : RequestValidationError
 }
 
 /**
  * Errors that can occur while resolving an authorization request
  */
 sealed interface ResolutionError : AuthorizationRequestError {
-    data class UnknownScope(val scope: Scope) : ResolutionError
+    data class UnknownScope(val scope: Scope) :
+        ResolutionError
+
+    data object FetchingPresentationDefinitionNotSupported : ResolutionError {
+        @Suppress("unused")
+        private fun readResolve(): Any = FetchingPresentationDefinitionNotSupported
+    }
+
+    data class UnableToFetchPresentationDefinition(val cause: Throwable) : ResolutionError
     data class UnableToFetchRequestObject(val cause: Throwable) : ResolutionError
     data class ClientMetadataJwksUnparsable(val cause: Throwable) : ResolutionError
+    data class ClientMetadataJwkResolutionFailed(val cause: Throwable) : ResolutionError
     data class InvalidTransactionData(val cause: Throwable) : ResolutionError
+
     data object ClientVpFormatsNotSupportedFromWallet : ResolutionError {
         @Suppress("unused")
         private fun readResolve(): Any = ClientVpFormatsNotSupportedFromWallet
@@ -548,8 +514,8 @@ data class ErrorDispatchDetails(
     val nonce: String?,
     val state: String?,
     val clientId: VerifierId?,
-    val responseEncryptionSpecification: ResponseEncryptionSpecification?,
-) : java.io.Serializable {
+    val jarmRequirement: JarmRequirement?,
+) : Serializable {
     companion object
 }
 
@@ -559,10 +525,21 @@ data class ErrorDispatchDetails(
  * fetches parts of the authorization request which are provided by reference)
  *
  */
-fun interface AuthorizationRequestResolver {
+interface AuthorizationRequestResolver {
 
     /**
      * Tries to validate and request the provided [uri] into a [ResolvedRequestObject].
      */
     suspend fun resolveRequestUri(uri: String): Resolution
+
+    suspend fun resolvePaymentUri(uri: String, pspUri: String, credentialId4Payment: String): Resolution
+}
+
+sealed interface PresentationQuery {
+
+    @JvmInline
+    value class ByPresentationDefinition(val value: PresentationDefinition) : PresentationQuery
+
+    @JvmInline
+    value class ByDigitalCredentialsQuery(val value: DCQL) : PresentationQuery
 }

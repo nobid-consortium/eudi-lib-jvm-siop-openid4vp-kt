@@ -16,13 +16,14 @@
 package eu.europa.ec.eudi.openid4vp
 
 import eu.europa.ec.eudi.openid4vp.ResolvedRequestObject.*
+import java.io.Serializable
 import java.net.URI
 
 /**
  * Representation of holder's consensus to
  * a [ResolvedRequestObject]
  */
-sealed interface Consensus : java.io.Serializable {
+sealed interface Consensus : Serializable {
 
     /**
      * No consensus. Holder decided to reject
@@ -49,23 +50,23 @@ sealed interface Consensus : java.io.Serializable {
 
         /**
          * In response to a [OpenId4VPAuthorization] where the
-         * wallet has claims that fulfill Verifier's query
+         * wallet has claims that fulfill Verifier's presentation definition
          * and holder has chosen the claims to include
-         * @param verifiablePresentations the Verifiable Presentations to be included in the authorization response
+         * @param vpContent the VpContent to be included in the authorization response
          */
         data class VPTokenConsensus(
-            val verifiablePresentations: VerifiablePresentations,
+            val vpContent: VpContent,
         ) : PositiveConsensus
 
         /**
          * In response to a [SiopOpenId4VPAuthentication]
          *
          * @param idToken The id_token produced by the wallet
-         * @param verifiablePresentations the Verifiable Presentations to be included in the authorization response
+         * @param vpContent the VpContent to be included in the authorization response
          */
         data class IdAndVPTokenConsensus(
             val idToken: Jwt,
-            val verifiablePresentations: VerifiablePresentations,
+            val vpContent: VpContent,
         ) : PositiveConsensus
     }
 }
@@ -74,7 +75,7 @@ sealed interface Consensus : java.io.Serializable {
  * The outcome of dispatching an [Consensus] to
  * verifier/RP.
  */
-sealed interface DispatchOutcome : java.io.Serializable {
+sealed interface DispatchOutcome : Serializable {
 
     /**
      * In case verifier requested response to be redirected to a URI,
@@ -90,7 +91,7 @@ sealed interface DispatchOutcome : java.io.Serializable {
         /**
          * When verifier/RP acknowledged the direct post
          */
-        data class Accepted(val redirectURI: URI?) : VerifierResponse
+        data class Accepted(val redirectURI: URI?, val paymentId: String?) : VerifierResponse
 
         /**
          * When verifier/RP reject the direct post
@@ -130,11 +131,11 @@ interface Dispatcher {
         encryptionParameters: EncryptionParameters?,
     ): DispatchOutcome =
         when (request.responseMode) {
-            is ResponseMode.DirectPost -> post(request, consensus, null)
+            is ResponseMode.DirectPost -> post(request, consensus, encryptionParameters)
             is ResponseMode.DirectPostJwt -> post(request, consensus, encryptionParameters)
-            is ResponseMode.Query -> encodeRedirectURI(request, consensus, null)
+            is ResponseMode.Query -> encodeRedirectURI(request, consensus, encryptionParameters)
             is ResponseMode.QueryJwt -> encodeRedirectURI(request, consensus, encryptionParameters)
-            is ResponseMode.Fragment -> encodeRedirectURI(request, consensus, null)
+            is ResponseMode.Fragment -> encodeRedirectURI(request, consensus, encryptionParameters)
             is ResponseMode.FragmentJwt -> encodeRedirectURI(request, consensus, encryptionParameters)
         }
 
@@ -153,7 +154,7 @@ interface Dispatcher {
     suspend fun post(
         request: ResolvedRequestObject,
         consensus: Consensus,
-        encryptionParameters: EncryptionParameters? = null,
+        encryptionParameters: EncryptionParameters?,
     ): DispatchOutcome.VerifierResponse
 
     /**
@@ -173,6 +174,6 @@ interface Dispatcher {
     suspend fun encodeRedirectURI(
         request: ResolvedRequestObject,
         consensus: Consensus,
-        encryptionParameters: EncryptionParameters? = null,
+        encryptionParameters: EncryptionParameters?,
     ): DispatchOutcome.RedirectURI
 }

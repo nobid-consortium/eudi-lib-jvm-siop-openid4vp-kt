@@ -33,6 +33,7 @@ import io.ktor.client.request.forms.*
 import io.ktor.http.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import java.net.URL
@@ -45,8 +46,8 @@ internal class RequestFetcher(
     /**
      * Fetches the authorization request, if needed
      */
-    suspend fun fetchRequest(request: UnvalidatedRequest): ReceivedRequest = when (request) {
-        is UnvalidatedRequest.Plain -> ReceivedRequest.Unsigned(request.requestObject)
+    suspend fun fetchRequest(request: UnvalidatedRequest): FetchedRequest = when (request) {
+        is UnvalidatedRequest.Plain -> FetchedRequest.Plain(request.requestObject)
         is UnvalidatedRequest.JwtSecured -> {
             val (jwt, walletNonce) = when (request) {
                 is UnvalidatedRequest.JwtSecured.PassByValue -> request.jwt to null
@@ -108,13 +109,13 @@ private fun SiopOpenId4VPConfig.ensureValid(
     expectedClient: String,
     expectedWalletNonce: Nonce?,
     unverifiedJwt: Jwt,
-): ReceivedRequest.Signed {
+): FetchedRequest.JwtSecured {
     val signedJwt = ensureIsSignedJwt(unverifiedJwt).also(::ensureSupportedSigningAlgorithm)
-    ensureSameClientId(expectedClient, signedJwt)
+    val clientId = ensureSameClientId(expectedClient, signedJwt)
     if (expectedWalletNonce != null) {
         ensureSameWalletNonce(expectedWalletNonce, signedJwt)
     }
-    return ReceivedRequest.Signed(signedJwt)
+    return FetchedRequest.JwtSecured(clientId, signedJwt)
 }
 
 private fun ensureIsSignedJwt(unverifiedJwt: Jwt): SignedJWT =
@@ -191,7 +192,7 @@ private fun HttpRequestBuilder.addAcceptContentTypeJwt() {
 
 private const val CONTENT_TYPE_JWT = "JWT"
 
-private fun Jwt.decrypt(recipientKey: ECKey): Result<Jwt> = runCatchingCancellable {
+private fun Jwt.decrypt(recipientKey: ECKey): Result<Jwt> = runCatching {
     val jwe = JWEObject.parse(this)
     require(CONTENT_TYPE_JWT == jwe.header.contentType) { "JWEObject must contain a JWT Payload" }
 

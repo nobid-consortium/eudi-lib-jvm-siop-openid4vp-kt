@@ -24,7 +24,6 @@ import com.nimbusds.jose.jwk.source.ImmutableJWKSet
 import com.nimbusds.jose.jwk.source.JWKSource
 import com.nimbusds.jose.proc.*
 import com.nimbusds.jose.shaded.gson.Gson
-import com.nimbusds.jose.util.JSONObjectUtils
 import com.nimbusds.jose.util.X509CertUtils
 import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.SignedJWT
@@ -33,7 +32,7 @@ import com.nimbusds.jwt.proc.DefaultJWTProcessor
 import com.nimbusds.jwt.proc.JWTClaimsSetVerifier
 import com.nimbusds.jwt.util.DateUtils
 import eu.europa.ec.eudi.openid4vp.*
-import eu.europa.ec.eudi.openid4vp.SupportedClientIdPrefix.Preregistered
+import eu.europa.ec.eudi.openid4vp.SupportedClientIdScheme.Preregistered
 import eu.europa.ec.eudi.openid4vp.internal.*
 import io.ktor.client.*
 import io.ktor.client.call.*
@@ -42,8 +41,10 @@ import io.ktor.client.request.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import java.net.URI
-import java.security.MessageDigest
 import java.security.PublicKey
 import java.security.cert.X509Certificate
 import java.time.Clock
@@ -55,10 +56,10 @@ import kotlin.time.toKotlinDuration
 internal sealed interface AuthenticatedClient {
     data class Preregistered(val preregisteredClient: PreregisteredClient) : AuthenticatedClient
     data class RedirectUri(val clientId: URI) : AuthenticatedClient
-    data class DecentralizedIdentifier(val client: DID, val publicKey: PublicKey) : AuthenticatedClient
-    data class VerifierAttestation(val clientId: OriginalClientId, val claims: VerifierAttestationClaims) : AuthenticatedClient
     data class X509SanDns(val clientId: OriginalClientId, val chain: List<X509Certificate>) : AuthenticatedClient
-    data class X509Hash(val clientId: OriginalClientId, val chain: List<X509Certificate>) : AuthenticatedClient
+    data class X509SanUri(val clientId: URI, val chain: List<X509Certificate>) : AuthenticatedClient
+    data class DIDClient(val client: DID, val publicKey: PublicKey) : AuthenticatedClient
+    data class Attested(val clientId: OriginalClientId, val claims: VerifierAttestationClaims) : AuthenticatedClient
 }
 
 internal data class AuthenticatedRequest(
@@ -70,144 +71,138 @@ internal class RequestAuthenticator(siopOpenId4VPConfig: SiopOpenId4VPConfig, ht
     private val clientAuthenticator = ClientAuthenticator(siopOpenId4VPConfig)
     private val signatureVerifier = JarJwtSignatureVerifier(siopOpenId4VPConfig, httpClient)
 
-    suspend fun authenticate(request: ReceivedRequest): AuthenticatedRequest = coroutineScope {
+    suspend fun authenticate(request: FetchedRequest): AuthenticatedRequest = coroutineScope {
         val client = clientAuthenticator.authenticateClient(request)
         when (request) {
-            is ReceivedRequest.Unsigned -> {
+            is FetchedRequest.Plain -> {
                 AuthenticatedRequest(client, request.requestObject)
             }
 
-            is ReceivedRequest.Signed -> {
-                val signedJwt = request.ensureSingleSignedRequest()
-                with(signatureVerifier) { verifySignature(client, signedJwt) }
-                AuthenticatedRequest(client, signedJwt.requestObject())
+            is FetchedRequest.JwtSecured -> {
+                // [customization Bancomat]
+                // reason: Disabled verification for compliancy with Bancomat
+                /* with(signatureVerifier) { verifySignature(client, request.jwt) } */
+                AuthenticatedRequest(client, request.jwt.requestObject())
             }
         }
     }
 }
 
 internal class ClientAuthenticator(private val siopOpenId4VPConfig: SiopOpenId4VPConfig) {
-    suspend fun authenticateClient(request: ReceivedRequest): AuthenticatedClient {
+    suspend fun authenticateClient(request: FetchedRequest): AuthenticatedClient {
         val requestObject = when (request) {
-            is ReceivedRequest.Signed -> {
-                request.ensureSingleSignedRequest().requestObject()
-            }
-            is ReceivedRequest.Unsigned -> request.requestObject
+            is FetchedRequest.JwtSecured -> request.jwt.requestObject()
+            is FetchedRequest.Plain -> request.requestObject
         }
 
-        val (originalClientId, clientIdPrefix) = originalClientIdAndPrefix(requestObject)
-        return when (clientIdPrefix) {
+        val (originalClientId, clientIdScheme) = originalClientIdAndScheme(requestObject)
+        return when (clientIdScheme) {
             is Preregistered -> {
-                val registeredClient = clientIdPrefix.clients[originalClientId]
+                val registeredClient = clientIdScheme.clients[originalClientId]
                 ensureNotNull(registeredClient) { RequestValidationError.InvalidClientId.asException() }
-                if (request is ReceivedRequest.Signed) {
+                if (request is FetchedRequest.JwtSecured) {
                     ensureNotNull(registeredClient.jarConfig) {
-                        invalidPrefix("$registeredClient cannot place signed request")
+                        invalidScheme("$registeredClient cannot place signed request")
                     }
                 }
                 AuthenticatedClient.Preregistered(registeredClient)
             }
 
-            SupportedClientIdPrefix.RedirectUri -> {
-                ensure(request is ReceivedRequest.Unsigned) {
-                    invalidPrefix("${clientIdPrefix.prefix()} cannot be used in signed request")
+            SupportedClientIdScheme.RedirectUri -> {
+                ensure(request is FetchedRequest.Plain) {
+                    invalidScheme("${clientIdScheme.scheme()} cannot be used in signed request")
                 }
                 val originalClientIdAsUri =
                     originalClientId.asURI { RequestValidationError.InvalidClientId.asException() }.getOrThrow()
                 AuthenticatedClient.RedirectUri(originalClientIdAsUri)
             }
 
-            is SupportedClientIdPrefix.DecentralizedIdentifier -> {
-                ensure(request is ReceivedRequest.Signed) {
-                    invalidPrefix("${clientIdPrefix.prefix()} cannot be used in unsigned request")
+            is SupportedClientIdScheme.X509SanDns -> {
+                ensure(request is FetchedRequest.JwtSecured) {
+                    invalidScheme("${clientIdScheme.scheme()} cannot be used in unsigned request")
+                }
+                val chain = x5c(originalClientId, request, clientIdScheme.trust) {
+                    val dnsNames = sanOfDNSName().getOrNull()
+                    ensureNotNull(dnsNames) { invalidJarJwt("Certificates misses DNS names") }
+                }
+                AuthenticatedClient.X509SanDns(originalClientId, chain)
+            }
+
+            is SupportedClientIdScheme.X509SanUri -> {
+                ensure(request is FetchedRequest.JwtSecured) {
+                    invalidScheme("${clientIdScheme.scheme()} cannot be used in unsigned request")
+                }
+                val chain = x5c(originalClientId, request, clientIdScheme.trust) {
+                    val dnsNames = sanOfUniformResourceIdentifier().getOrNull()
+                    ensureNotNull(dnsNames) { invalidJarJwt("Certificates misses URI names") }
+                }
+                val originalClientIdAsUri =
+                    originalClientId.asURI { RequestValidationError.InvalidClientId.asException() }.getOrThrow()
+                AuthenticatedClient.X509SanUri(originalClientIdAsUri, chain)
+            }
+
+            is SupportedClientIdScheme.DID -> {
+                ensure(request is FetchedRequest.JwtSecured) {
+                    invalidScheme("${clientIdScheme.scheme()} cannot be used in unsigned request")
                 }
                 val originalClientIdAsDID = ensureNotNull(DID.parse(originalClientId).getOrNull()) {
                     RequestValidationError.InvalidClientId.asException()
                 }
-                val clientPubKey = lookupKeyByDID(request, originalClientIdAsDID, clientIdPrefix.lookup)
-                AuthenticatedClient.DecentralizedIdentifier(originalClientIdAsDID, clientPubKey)
+                val clientPubKey = lookupKeyByDID(request, originalClientIdAsDID, clientIdScheme.lookup)
+                AuthenticatedClient.DIDClient(originalClientIdAsDID, clientPubKey)
             }
 
-            is SupportedClientIdPrefix.VerifierAttestation -> {
-                ensure(request is ReceivedRequest.Signed) {
-                    invalidPrefix("${clientIdPrefix.prefix()} cannot be used in unsigned request")
+            is SupportedClientIdScheme.VerifierAttestation -> {
+                ensure(request is FetchedRequest.JwtSecured) {
+                    invalidScheme("${clientIdScheme.scheme()} cannot be used in unsigned request")
                 }
                 val attestedClaims =
-                    verifierAttestation(siopOpenId4VPConfig.clock, clientIdPrefix, request, originalClientId)
-                AuthenticatedClient.VerifierAttestation(originalClientId, attestedClaims)
-            }
-
-            is SupportedClientIdPrefix.X509SanDns -> {
-                ensure(request is ReceivedRequest.Signed) {
-                    invalidPrefix("${clientIdPrefix.prefix()} cannot be used in unsigned request")
-                }
-                val chain = x5c(request, clientIdPrefix.trust)
-
-                val alternativeNames = chain.first().sanOfDNSName().getOrNull()
-                ensureNotNull(alternativeNames) { invalidJarJwt("Certificates misses DNS names") }
-                ensure(originalClientId in alternativeNames) {
-                    invalidJarJwt("ClientId not found in certificate's subject alternative names")
-                }
-
-                AuthenticatedClient.X509SanDns(originalClientId, chain)
-            }
-
-            is SupportedClientIdPrefix.X509Hash -> {
-                ensure(request is ReceivedRequest.Signed) {
-                    invalidPrefix("${clientIdPrefix.prefix()} cannot be used in unsigned request")
-                }
-                val chain = x5c(request, clientIdPrefix.trust)
-
-                val expectedHash = base64UrlNoPadding.encode(
-                    MessageDigest.getInstance("SHA-256").digest(chain.first().encoded),
-                )
-                ensure(expectedHash == originalClientId) {
-                    invalidJarJwt("ClientId does not match leaf certificate's SHA-256 hash")
-                }
-
-                AuthenticatedClient.X509Hash(originalClientId, chain)
+                    verifierAttestation(siopOpenId4VPConfig.clock, clientIdScheme, request, originalClientId)
+                AuthenticatedClient.Attested(originalClientId, attestedClaims)
             }
         }
     }
 
-    private fun originalClientIdAndPrefix(requestObject: UnvalidatedRequestObject): Pair<OriginalClientId, SupportedClientIdPrefix> {
+    private fun originalClientIdAndScheme(requestObject: UnvalidatedRequestObject): Pair<OriginalClientId, SupportedClientIdScheme> {
         val clientId = ensureNotNull(requestObject.clientId) { RequestValidationError.MissingClientId.asException() }
         val verifierId =
-            VerifierId.parse(clientId).getOrElse { throw invalidPrefix("Invalid client_id: ${it.message}") }
-        val supportedClientIdPrefix = siopOpenId4VPConfig.supportedClientIdPrefix(verifierId.prefix)
-        ensureNotNull(supportedClientIdPrefix) { RequestValidationError.UnsupportedClientIdPrefix.asException() }
-        return verifierId.originalClientId to supportedClientIdPrefix
+            VerifierId.parse(clientId).getOrElse { throw invalidScheme("Invalid client_id: ${it.message}") }
+        val supportedClientIdScheme = siopOpenId4VPConfig.supportedClientIdScheme(verifierId.scheme)
+        ensureNotNull(supportedClientIdScheme) { RequestValidationError.UnsupportedClientIdScheme.asException() }
+        return verifierId.originalClientId to supportedClientIdScheme
     }
 
     private fun x5c(
-        request: ReceivedRequest.Signed,
+        originalClientId: OriginalClientId,
+        request: FetchedRequest.JwtSecured,
         trust: X509CertificateTrust,
+        subjectAlternativeNames: X509Certificate.() -> List<String>,
     ): List<X509Certificate> {
-        val jwt = request.ensureSingleSignedRequest()
-        val x5c = jwt.header?.x509CertChain
+        val x5c = request.jwt.header?.x509CertChain
         ensureNotNull(x5c) { invalidJarJwt("Missing x5c") }
-        val pubCertChain = x5c.mapNotNull { runCatchingCancellable { X509CertUtils.parse(it.decode()) }.getOrNull() }
+        val pubCertChain = x5c.mapNotNull { runCatching { X509CertUtils.parse(it.decode()) }.getOrNull() }
         ensure(pubCertChain.isNotEmpty()) { invalidJarJwt("Invalid x5c") }
+
+        // [customization Latvia]
+        // reason: Disabled verification for compliancy with Latvia
+        /*
+        val alternativeNames = pubCertChain[0].subjectAlternativeNames()
+        ensure(originalClientId in alternativeNames) {
+            invalidJarJwt("ClientId not found in certificate's subject alternative names")
+        }
+         */
         ensure(trust.isTrusted(pubCertChain)) { invalidJarJwt("Untrusted x5c") }
         return pubCertChain
     }
 }
 
-private fun ReceivedRequest.Signed.ensureSingleSignedRequest(): SignedJWT {
-    val signedJwts = toSignedJwts()
-    return ensure(signedJwts.size == 1) {
-        invalidJarJwt("Multi-signed authorization requests are not yet supported")
-    }.let { signedJwts[0] }
-}
-
 private suspend fun lookupKeyByDID(
-    request: ReceivedRequest.Signed,
+    request: FetchedRequest.JwtSecured,
     clientId: DID,
     lookupPublicKeyByDIDUrl: LookupPublicKeyByDIDUrl,
 ): PublicKey = withContext(Dispatchers.IO) {
     val keyUrl: AbsoluteDIDUrl = run {
-        val jwt = request.ensureSingleSignedRequest()
-        val kid = ensureNotNull(jwt.header?.keyID) {
+        val kid = ensureNotNull(request.jwt.header?.keyID) {
             invalidJarJwt("Missing kid for client_id $clientId")
         }
         ensureNotNull(AbsoluteDIDUrl.parse(kid).getOrNull()) {
@@ -217,7 +212,7 @@ private suspend fun lookupKeyByDID(
     ensure(keyUrl.toString().startsWith(clientId.toString())) {
         invalidJarJwt("kid should be DID URL sub-resource of $clientId but is $keyUrl")
     }
-    val key = runCatchingCancellable { lookupPublicKeyByDIDUrl.resolveKey(keyUrl.uri) }.getOrNull()
+    val key = runCatching { lookupPublicKeyByDIDUrl.resolveKey(keyUrl.uri) }.getOrNull()
     ensureNotNull(key) {
         RequestValidationError.DIDResolutionFailed(keyUrl.toString()).asException()
     }
@@ -225,21 +220,20 @@ private suspend fun lookupKeyByDID(
 
 private fun verifierAttestation(
     clock: Clock,
-    supportedPrefix: SupportedClientIdPrefix.VerifierAttestation,
-    request: ReceivedRequest.Signed,
+    supportedScheme: SupportedClientIdScheme.VerifierAttestation,
+    request: FetchedRequest.JwtSecured,
     originalClientId: OriginalClientId,
 ): VerifierAttestationClaims {
-    val (trust, skew) = supportedPrefix
+    val (trust, skew) = supportedScheme
     fun invalidVerifierAttestationJwt(cause: String?) =
         invalidJarJwt("Invalid VerifierAttestation JWT. Details: $cause")
 
     val verifierAttestationJwt = run {
-        val jwt = request.ensureSingleSignedRequest()
-        val jwtString = jwt.header.customParams["jwt"]
+        val jwtString = request.jwt.header.customParams["jwt"]
         ensureNotNull(jwtString) { invalidJarJwt("Missing jwt JOSE Header") }
         ensure(jwtString is String) { invalidJarJwt("jwt JOSE Header doesn't contain a JWT") }
 
-        val parsedJwt = runCatchingCancellable { SignedJWT.parse(jwtString) }.getOrElse { error ->
+        val parsedJwt = runCatching { SignedJWT.parse(jwtString) }.getOrElse { error ->
             throw invalidVerifierAttestationJwt("Cannot be parsed  $error")
         }
         val expectedType = "verifier-attestation+jwt"
@@ -247,7 +241,7 @@ private fun verifierAttestation(
             invalidVerifierAttestationJwt("typ is not $expectedType ")
         }
         parsedJwt.apply {
-            runCatchingCancellable { verify(trust) }.getOrElse { throw invalidVerifierAttestationJwt("Not trusted. $it") }
+            runCatching { verify(trust) }.getOrElse { throw invalidVerifierAttestationJwt("Not trusted. $it") }
         }
     }
 
@@ -278,7 +272,14 @@ private class JarJwtSignatureVerifier(
     suspend fun verifySignature(client: AuthenticatedClient, signedJwt: SignedJWT) {
         try {
             val jwtProcessor = DefaultJWTProcessor<SecurityContext>().apply {
-                jwsTypeVerifier = DefaultJOSEObjectTypeVerifier(JOSEObjectType(OpenId4VPSpec.AUTHORIZATION_REQUEST_OBJECT_TYPE))
+                // see also: DefaultJOSEObjectTypeVerifier.JWT
+                jwsTypeVerifier =
+                    DefaultJOSEObjectTypeVerifier(
+                        JOSEObjectType("oauth-authz-req+jwt"),
+                        JOSEObjectType.JWT,
+                        JOSEObjectType(""),
+                        null,
+                    )
                 jwsKeySelector = jwsKeySelector(client)
                 jwtClaimsSetVerifier =
                     TimeChecks(siopOpenId4VPConfig.clock, siopOpenId4VPConfig.jarClockSkew.toKotlinDuration())
@@ -297,20 +298,20 @@ private class JarJwtSignatureVerifier(
             is AuthenticatedClient.Preregistered ->
                 getPreRegisteredClientJwsSelector(client)
 
-            is AuthenticatedClient.RedirectUri ->
-                throw RequestValidationError.UnsupportedClientIdPrefix.asException()
-
-            is AuthenticatedClient.DecentralizedIdentifier ->
-                JWSKeySelector<SecurityContext> { _, _ -> listOf(client.publicKey) }
-
-            is AuthenticatedClient.VerifierAttestation ->
-                JWSKeySelector<SecurityContext> { _, _ -> listOf(client.claims.verifierPubJwk.toPublicKey()) }
+            is AuthenticatedClient.X509SanUri ->
+                JWSKeySelector<SecurityContext> { _, _ -> listOf(client.chain[0].publicKey) }
 
             is AuthenticatedClient.X509SanDns ->
                 JWSKeySelector<SecurityContext> { _, _ -> listOf(client.chain[0].publicKey) }
 
-            is AuthenticatedClient.X509Hash ->
-                JWSKeySelector<SecurityContext> { _, _ -> listOf(client.chain[0].publicKey) }
+            is AuthenticatedClient.RedirectUri ->
+                throw RequestValidationError.UnsupportedClientIdScheme.asException()
+
+            is AuthenticatedClient.DIDClient ->
+                JWSKeySelector<SecurityContext> { _, _ -> listOf(client.publicKey) }
+
+            is AuthenticatedClient.Attested ->
+                JWSKeySelector<SecurityContext> { _, _ -> listOf(client.claims.verifierPubJwk.toPublicKey()) }
         }
 
     @Throws(AuthorizationRequestException::class)
@@ -339,14 +340,38 @@ private class JarJwtSignatureVerifier(
     }
 }
 
-private fun invalidPrefix(cause: String): AuthorizationRequestException =
-    RequestValidationError.InvalidClientIdPrefix(cause).asException()
+private fun invalidScheme(cause: String): AuthorizationRequestException =
+    RequestValidationError.InvalidClientIdScheme(cause).asException()
 
 private fun invalidJarJwt(cause: String): AuthorizationRequestException =
     RequestValidationError.InvalidJarJwt(cause).asException()
 
-internal fun SignedJWT.requestObject(): UnvalidatedRequestObject =
-    jsonSupport.decodeFromString(JSONObjectUtils.toJSONString(jwtClaimsSet.toJSONObject()))
+private fun SignedJWT.requestObject(): UnvalidatedRequestObject {
+    fun Map<String, Any?>.asJsonObject(): JsonObject {
+        val jsonStr = Gson().toJson(this)
+        return Json.parseToJsonElement(jsonStr).jsonObject
+    }
+
+    return with(jwtClaimsSet) {
+        UnvalidatedRequestObject(
+            responseType = getStringClaim("response_type"),
+            presentationDefinition = getJSONObjectClaim(OpenId4VPSpec.PRESENTATION_DEFINITION)?.asJsonObject(),
+            presentationDefinitionUri = getStringClaim(OpenId4VPSpec.PRESENTATION_DEFINITION_URI),
+            dcqlQuery = getJSONObjectClaim(OpenId4VPSpec.DCQL_QUERY)?.asJsonObject(),
+            scope = getStringClaim("scope"),
+            nonce = getStringClaim("nonce"),
+            responseMode = getStringClaim("response_mode"),
+            clientMetaData = getJSONObjectClaim("client_metadata")?.asJsonObject(),
+            clientId = getStringClaim("client_id"),
+            responseUri = getStringClaim(OpenId4VPSpec.RESPONSE_URI),
+            redirectUri = getStringClaim("redirect_uri"),
+            state = getStringClaim("state"),
+            supportedAlgorithm = getStringClaim("supported_algorithm"),
+            idTokenType = getStringClaim("id_token_type"),
+            transactionData = getStringListClaim(OpenId4VPSpec.TRANSACTION_DATA),
+        )
+    }
+}
 
 internal data class VerifierAttestationClaims(
     val iss: String,
@@ -369,7 +394,7 @@ private fun SignedJWT.verifierAttestationClaims(): VerifierAttestationClaims =
             nbf = notBeforeTime?.toInstant(),
             verifierPubJwk = run {
                 val cnf = requireNotNull(getJSONObjectClaim("cnf")) { "Missing cnf" }
-                val jwk = runCatchingCancellable {
+                val jwk = runCatching {
                     val jwkObj = requireNotNull(cnf["jwk"]) { "Missing jwk" }
                     JWK.parse(Gson().toJson(jwkObj))
                 }.getOrNull()
@@ -394,13 +419,17 @@ private class TimeChecks(
         val skewInSeconds = skew.inWholeSeconds
 
         val exp = claimsSet.expirationTime
-        if (exp != null && !DateUtils.isAfter(exp, now, skewInSeconds)) {
-            throw BadJWTException("Expired JWT")
+        if (exp != null) {
+            if (!DateUtils.isAfter(exp, now, skewInSeconds)) {
+                throw BadJWTException("Expired JWT")
+            }
         }
 
         val nbf = claimsSet.notBeforeTime
-        if (nbf != null && !DateUtils.isBefore(nbf, now, skewInSeconds)) {
-            throw BadJWTException("JWT before use time")
+        if (nbf != null) {
+            if (!DateUtils.isBefore(nbf, now, skewInSeconds)) {
+                throw BadJWTException("JWT before use time")
+            }
         }
     }
 }

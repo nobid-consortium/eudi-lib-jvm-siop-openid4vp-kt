@@ -26,14 +26,10 @@ import com.nimbusds.jose.jwk.gen.ECKeyGenerator
 import com.nimbusds.jwt.SignedJWT
 import com.nimbusds.oauth2.sdk.id.State
 import eu.europa.ec.eudi.openid4vp.*
-import eu.europa.ec.eudi.openid4vp.dcql.CredentialQuery
-import eu.europa.ec.eudi.openid4vp.dcql.Credentials
-import eu.europa.ec.eudi.openid4vp.dcql.DCQL
-import eu.europa.ec.eudi.openid4vp.dcql.DCQLMetaSdJwtVcExtensions
-import eu.europa.ec.eudi.openid4vp.dcql.QueryId
-import eu.europa.ec.eudi.openid4vp.internal.request.ClientMetaDataValidator
-import eu.europa.ec.eudi.openid4vp.internal.request.UnvalidatedClientMetaData
-import eu.europa.ec.eudi.openid4vp.internal.request.asURL
+import eu.europa.ec.eudi.openid4vp.internal.request.*
+import eu.europa.ec.eudi.prex.Id
+import eu.europa.ec.eudi.prex.PresentationDefinition
+import eu.europa.ec.eudi.prex.PresentationSubmission
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -50,19 +46,13 @@ class AuthorizationResponseBuilderTest {
     internal object Wallet {
 
         val config = SiopOpenId4VPConfig(
-            supportedClientIdPrefixes = listOf(SupportedClientIdPrefix.X509SanDns.NoValidation),
-            responseEncryptionConfiguration = ResponseEncryptionConfiguration.Supported(
+            supportedClientIdSchemes = listOf(SupportedClientIdScheme.X509SanDns.NoValidation),
+            jarmConfiguration = JarmConfiguration.Encryption(
                 supportedAlgorithms = listOf(JWEAlgorithm.ECDH_ES),
                 supportedMethods = listOf(EncryptionMethod.A256GCM),
             ),
             vpConfiguration = VPConfiguration(
-                vpFormatsSupported = VpFormatsSupported(
-                    VpFormatsSupported.SdJwtVc.HAIP,
-                    VpFormatsSupported.MsoMdoc(
-                        issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                        deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                    ),
-                ),
+                vpFormats = VpFormats(VpFormat.SdJwtVc.ES256, VpFormat.MsoMdoc.ES256),
             ),
             clock = Clock.systemDefaultZone(),
         )
@@ -70,7 +60,7 @@ class AuthorizationResponseBuilderTest {
 
     internal object Verifier {
 
-        private val responseEncryptionKeyPair: ECKey = ECKeyGenerator(Curve.P_256)
+        private val jarmEncryptionKeyPair: ECKey = ECKeyGenerator(Curve.P_256)
             .keyUse(KeyUse.ENCRYPTION)
             .algorithm(JWEAlgorithm.ECDH_ES)
             .keyID("123")
@@ -82,23 +72,17 @@ class AuthorizationResponseBuilderTest {
                 "did:example",
                 "did:key",
             ),
-            vpFormatsSupported = VpFormatsSupported(
-                msoMdoc = VpFormatsSupported.MsoMdoc(
-                    issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                    deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                ),
+            vpFormats = VpFormatsTO.make(
+                VpFormats(msoMdoc = VpFormat.MsoMdoc.ES256),
             ),
         )
 
         val metaDataRequestingEncryptedResponse = UnvalidatedClientMetaData(
-            jwks = JWKSet(responseEncryptionKeyPair).toJsonObject(true),
-            responseEncryptionMethodsSupported = listOf(EncryptionMethod.A256GCM.name),
-            vpFormatsSupported = VpFormatsSupported(
-                sdJwtVc = VpFormatsSupported.SdJwtVc.HAIP,
-                msoMdoc = VpFormatsSupported.MsoMdoc(
-                    issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                    deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                ),
+            jwks = JWKSet(jarmEncryptionKeyPair).toJsonObject(true),
+            authorizationEncryptedResponseAlg = jarmEncryptionKeyPair.algorithm.name,
+            authorizationEncryptedResponseEnc = EncryptionMethod.A256GCM.name,
+            vpFormats = VpFormatsTO.make(
+                VpFormats(msoMdoc = VpFormat.MsoMdoc.ES256),
             ),
         )
 
@@ -113,20 +97,16 @@ class AuthorizationResponseBuilderTest {
     @Test
     fun `id token request should produce a response with id token JWT`(): Unit = runTest {
         fun test(state: String? = null) {
-            val responseMode = ResponseMode.DirectPost("https://respond.here".asURL().getOrThrow())
             val verifierMetaData = ClientMetaDataValidator.validateClientMetaData(
                 Verifier.metaDataRequestingNotEncryptedResponse,
-                responseMode,
-                null,
-                Wallet.config.responseEncryptionConfiguration,
-                Wallet.config.vpConfiguration.vpFormatsSupported,
+                ResponseMode.DirectPost("https://respond.here".asURL().getOrThrow()),
             )
 
             val siopAuthRequestObject =
                 ResolvedRequestObject.SiopAuthentication(
                     idTokenType = listOf(IdTokenType.AttesterSigned),
                     subjectSyntaxTypesSupported = verifierMetaData.subjectSyntaxTypesSupported,
-                    responseEncryptionSpecification = verifierMetaData.responseEncryptionSpecification,
+                    jarmRequirement = Wallet.config.jarmRequirement(verifierMetaData),
                     client = Client.Preregistered("https%3A%2F%2Fclient.example.org%2Fcb", "Verifier"),
                     nonce = "0S6_WzA2Mj",
                     responseMode = ResponseMode.DirectPost("https://respond.here".asURL().getOrThrow()),
@@ -159,59 +139,43 @@ class AuthorizationResponseBuilderTest {
     }
 
     @Test
-    fun `when direct_post jwt, builder should return DirectPostJwt with response encryption parameters of correct type`() = runTest {
+    fun `when direct_post jwt, builder should return DirectPostJwt with JarmSpec of correct type`() = runTest {
         fun test(state: String? = null) {
             val responseMode = ResponseMode.DirectPostJwt("https://respond.here".asURL().getOrThrow())
-            val query = DCQL(
-                credentials = Credentials(
-                    CredentialQuery.sdJwtVc(
-                        id = QueryId("query_for_identity"),
-                        DCQLMetaSdJwtVcExtensions(
-                            vctValues = listOf("identity_credential"),
-                        ),
-                    ),
-                ),
-            )
             val verifierMetaData = assertDoesNotThrow {
-                ClientMetaDataValidator.validateClientMetaData(
-                    Verifier.metaDataRequestingEncryptedResponse,
-                    responseMode,
-                    query,
-                    Wallet.config.responseEncryptionConfiguration,
-                    Wallet.config.vpConfiguration.vpFormatsSupported,
-                )
+                ClientMetaDataValidator.validateClientMetaData(Verifier.metaDataRequestingEncryptedResponse, responseMode)
             }
+
             val resolvedRequest =
                 ResolvedRequestObject.OpenId4VPAuthorization(
-                    query = query,
-                    responseEncryptionSpecification = verifierMetaData.responseEncryptionSpecification,
-                    vpFormatsSupported = VpFormatsSupported(
-                        msoMdoc = VpFormatsSupported.MsoMdoc(
-                            issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                            deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
+                    presentationQuery = PresentationQuery.ByPresentationDefinition(
+                        PresentationDefinition(
+                            id = Id("pdId"),
+                            inputDescriptors = emptyList(),
                         ),
                     ),
+                    jarmRequirement = Wallet.config.jarmRequirement(verifierMetaData),
+                    vpFormats = VpFormats(msoMdoc = VpFormat.MsoMdoc.ES256),
                     client = Client.Preregistered("https%3A%2F%2Fclient.example.org%2Fcb", "Verifier"),
                     nonce = "0S6_WzA2Mj",
                     responseMode = responseMode,
                     state = state,
                     transactionData = null,
-                    verifierInfo = null,
                 )
 
             val vpTokenConsensus = Consensus.PositiveConsensus.VPTokenConsensus(
-                VerifiablePresentations(
-                    mapOf(
-                        QueryId("pdId") to listOf(VerifiablePresentation.Generic("dummy_vp_token")),
-                    ),
+                VpContent.PresentationExchange(
+                    listOf(VerifiablePresentation.Generic("dummy_vp_token")),
+                    PresentationSubmission(Id("psId"), Id("pdId"), emptyList()),
                 ),
             )
             val response = resolvedRequest.responseWith(vpTokenConsensus, null)
 
             assertTrue("Response not of the expected type DirectPostJwt") { response is AuthorizationResponse.DirectPostJwt }
             assertIs<AuthorizationResponse.DirectPostJwt>(response)
-            val responseEncryptionSpecification = response.responseEncryptionSpecification
-            assertNotNull(responseEncryptionSpecification)
+            val jarmOption = response.jarmRequirement
+            assertNotNull(jarmOption)
+            assertIs<JarmRequirement.Encrypted>(jarmOption)
         }
 
         test(genState())

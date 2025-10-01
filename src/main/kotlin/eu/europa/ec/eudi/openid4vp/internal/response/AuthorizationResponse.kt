@@ -16,13 +16,14 @@
 package eu.europa.ec.eudi.openid4vp.internal.response
 
 import eu.europa.ec.eudi.openid4vp.*
+import java.io.Serializable
 import java.net.URI
 import java.net.URL
 
 /**
  * The payload of an [AuthorizationResponse]
  */
-internal sealed interface AuthorizationResponsePayload : java.io.Serializable {
+internal sealed interface AuthorizationResponsePayload : Serializable {
 
     val nonce: String?
     val state: String?
@@ -50,13 +51,13 @@ internal sealed interface AuthorizationResponsePayload : java.io.Serializable {
      * In response to a [ResolvedRequestObject.OpenId4VPAuthorization]
      * and holder's [Consensus.PositiveConsensus.VPTokenConsensus]
      *
-     * @param verifiablePresentations the vp related information
-     * that fulfils the [ResolvedRequestObject.OpenId4VPAuthorization.query]
+     * @param vpContent the vp related information
+     * that fulfils the [ResolvedRequestObject.OpenId4VPAuthorization.presentationQuery]
      * @param state the state of the [ request][ResolvedRequestObject.OpenId4VPAuthorization.state]
      * @param encryptionParameters the encryption parameters that may be needed during the response dispatch
      */
     data class OpenId4VPAuthorization(
-        val verifiablePresentations: VerifiablePresentations,
+        val vpContent: VpContent,
         override val nonce: String,
         override val state: String?,
         override val clientId: VerifierId,
@@ -68,14 +69,14 @@ internal sealed interface AuthorizationResponsePayload : java.io.Serializable {
      * and holder's [Consensus.PositiveConsensus.IdAndVPTokenConsensus]
      *
      * @param idToken The id_token produced by the wallet
-     * @param verifiablePresentations the vp related information
-     * that fulfils the [ResolvedRequestObject.OpenId4VPAuthorization.query]
+     * @param vpContent the vp related information
+     * that fulfils the [ResolvedRequestObject.OpenId4VPAuthorization.presentationQuery]
      * @param state the state of the [request][ResolvedRequestObject.SiopOpenId4VPAuthentication.state]
      * @param encryptionParameters the encryption parameters that may be needed during the response dispatch
      */
     data class SiopOpenId4VPAuthentication(
         val idToken: Jwt,
-        val verifiablePresentations: VerifiablePresentations,
+        val vpContent: VpContent,
         override val nonce: String,
         override val state: String?,
         override val clientId: VerifierId,
@@ -113,7 +114,7 @@ internal sealed interface AuthorizationResponsePayload : java.io.Serializable {
 /**
  * An OAUTH2 authorization response
  */
-internal sealed interface AuthorizationResponse : java.io.Serializable {
+internal sealed interface AuthorizationResponse : Serializable {
 
     /**
      * An authorization response to be communicated to verifier/RP via direct_post method
@@ -131,19 +132,13 @@ internal sealed interface AuthorizationResponse : java.io.Serializable {
      *
      * @param responseUri the verifier/RP URI where the response will be posted
      * @param data the contents of the authorization response
-     * @param responseEncryptionSpecification the verifier/RP's requirements for authorization response encryption
+     * @param jarmRequirement the verifier/RP's requirements for JARM
      */
     data class DirectPostJwt(
         val responseUri: URL,
         val data: AuthorizationResponsePayload,
-        val responseEncryptionSpecification: ResponseEncryptionSpecification?,
-    ) : AuthorizationResponse {
-        init {
-            if (data !is AuthorizationResponsePayload.InvalidRequest) {
-                requireNotNull(responseEncryptionSpecification)
-            }
-        }
-    }
+        val jarmRequirement: JarmRequirement,
+    ) : AuthorizationResponse
 
     /**
      * An authorization response to be communicated to verifier/RP via redirect using
@@ -158,22 +153,16 @@ internal sealed interface AuthorizationResponse : java.io.Serializable {
 
     /**
      * An authorization response to be communicated to verifier/RP via redirect using
-     * query parameters and authorization response encryption
+     * query parameters and JARM
      * @param redirectUri the verifier/RP URI where the response will be redirected to
      * @param data the contents of the authorization request
-     * @param responseEncryptionSpecification the verifier/RP's requirements for authorization response encryption
+     * @param jarmRequirement the verifier/RP's requirements for JARM
      */
     data class QueryJwt(
         val redirectUri: URI,
         val data: AuthorizationResponsePayload,
-        val responseEncryptionSpecification: ResponseEncryptionSpecification?,
-    ) : AuthorizationResponse {
-        init {
-            if (data !is AuthorizationResponsePayload.InvalidRequest) {
-                requireNotNull(responseEncryptionSpecification)
-            }
-        }
-    }
+        val jarmRequirement: JarmRequirement,
+    ) : AuthorizationResponse
 
     /**
      * An authorization response to be communicated to verifier/RP via redirect using
@@ -188,22 +177,16 @@ internal sealed interface AuthorizationResponse : java.io.Serializable {
 
     /**
      * An authorization response to be communicated to verifier/RP via redirect using
-     * fragment and authorization response encryption
+     * fragment and JARM
      * @param redirectUri the verifier/RP URI where the response will be redirected to
      * @param data the contents of the authorization request
-     * @param responseEncryptionSpecification the verifier/RP's requirements for authorization response encryption
+     * @param jarmRequirement the verifier/RP's requirements for JARM
      */
     data class FragmentJwt(
         val redirectUri: URI,
         val data: AuthorizationResponsePayload,
-        val responseEncryptionSpecification: ResponseEncryptionSpecification?,
-    ) : AuthorizationResponse {
-        init {
-            if (data !is AuthorizationResponsePayload.InvalidRequest) {
-                requireNotNull(responseEncryptionSpecification)
-            }
-        }
-    }
+        val jarmRequirement: JarmRequirement,
+    ) : AuthorizationResponse
 }
 
 internal fun ResolvedRequestObject.responseWith(
@@ -214,18 +197,20 @@ internal fun ResolvedRequestObject.responseWith(
     return responseWith(payload)
 }
 
+private fun requireCompatibleVpContent(presentationQuery: PresentationQuery, vpContent: VpContent) =
+    when (presentationQuery) {
+        is PresentationQuery.ByPresentationDefinition ->
+            require(vpContent is VpContent.PresentationExchange) { "PresentationExchange expected" }
+
+        is PresentationQuery.ByDigitalCredentialsQuery ->
+            require(vpContent is VpContent.DCQL) { "DCQL expected" }
+    }
+
 private fun ResolvedRequestObject.responsePayload(
     consensus: Consensus,
     encryptionParameters: EncryptionParameters?,
 ): AuthorizationResponsePayload = when (consensus) {
-    is Consensus.NegativeConsensus ->
-        AuthorizationResponsePayload.NoConsensusResponseData(
-            nonce,
-            state,
-            client.id,
-            encryptionParameters,
-        )
-
+    is Consensus.NegativeConsensus -> AuthorizationResponsePayload.NoConsensusResponseData(nonce, state, client.id)
     is Consensus.PositiveConsensus -> when (this) {
         is ResolvedRequestObject.SiopAuthentication -> {
             require(consensus is Consensus.PositiveConsensus.IdTokenConsensus) { "IdTokenConsensus expected" }
@@ -240,8 +225,9 @@ private fun ResolvedRequestObject.responsePayload(
 
         is ResolvedRequestObject.OpenId4VPAuthorization -> {
             require(consensus is Consensus.PositiveConsensus.VPTokenConsensus) { "VPTokenConsensus expected" }
+            requireCompatibleVpContent(presentationQuery, consensus.vpContent)
             AuthorizationResponsePayload.OpenId4VPAuthorization(
-                consensus.verifiablePresentations,
+                consensus.vpContent,
                 nonce,
                 state,
                 client.id,
@@ -251,9 +237,10 @@ private fun ResolvedRequestObject.responsePayload(
 
         is ResolvedRequestObject.SiopOpenId4VPAuthentication -> {
             require(consensus is Consensus.PositiveConsensus.IdAndVPTokenConsensus) { "IdAndVPTokenConsensus expected" }
+            requireCompatibleVpContent(presentationQuery, consensus.vpContent)
             AuthorizationResponsePayload.SiopOpenId4VPAuthentication(
                 consensus.idToken,
-                consensus.verifiablePresentations,
+                consensus.vpContent,
                 nonce,
                 state,
                 client.id,
@@ -265,20 +252,15 @@ private fun ResolvedRequestObject.responsePayload(
 
 private fun ResolvedRequestObject.responseWith(
     data: AuthorizationResponsePayload,
-): AuthorizationResponse =
-    when (val mode = responseMode) {
+): AuthorizationResponse {
+    fun jarmOption() = checkNotNull(jarmRequirement)
+
+    return when (val mode = responseMode) {
         is ResponseMode.DirectPost -> AuthorizationResponse.DirectPost(mode.responseURI, data)
-        is ResponseMode.DirectPostJwt -> AuthorizationResponse.DirectPostJwt(
-            mode.responseURI,
-            data,
-            checkNotNull(responseEncryptionSpecification),
-        )
+        is ResponseMode.DirectPostJwt -> AuthorizationResponse.DirectPostJwt(mode.responseURI, data, jarmOption())
         is ResponseMode.Fragment -> AuthorizationResponse.Fragment(mode.redirectUri, data)
-        is ResponseMode.FragmentJwt -> AuthorizationResponse.FragmentJwt(
-            mode.redirectUri,
-            data,
-            checkNotNull(responseEncryptionSpecification),
-        )
+        is ResponseMode.FragmentJwt -> AuthorizationResponse.FragmentJwt(mode.redirectUri, data, jarmOption())
         is ResponseMode.Query -> AuthorizationResponse.Query(mode.redirectUri, data)
-        is ResponseMode.QueryJwt -> AuthorizationResponse.QueryJwt(mode.redirectUri, data, checkNotNull(responseEncryptionSpecification))
+        is ResponseMode.QueryJwt -> AuthorizationResponse.QueryJwt(mode.redirectUri, data, jarmOption())
     }
+}

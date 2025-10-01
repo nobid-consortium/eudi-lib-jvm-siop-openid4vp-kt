@@ -33,14 +33,13 @@ class WalletMetaDataTest {
     @Test
     fun `test with jar encryption`() = runTest {
         val config = SiopOpenId4VPConfig(
-            supportedClientIdPrefixes = listOf(SupportedClientIdPrefix.X509SanDns.NoValidation),
+            supportedClientIdSchemes = listOf(SupportedClientIdScheme.X509SanDns.NoValidation),
             vpConfiguration = VPConfiguration(
-                vpFormatsSupported = VpFormatsSupported(
-                    VpFormatsSupported.SdJwtVc.HAIP,
-                    VpFormatsSupported.MsoMdoc(
-                        issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                        deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                    ),
+                presentationDefinitionUriSupported = false,
+                knownPresentationDefinitionsPerScope = emptyMap(),
+                vpFormats = VpFormats(
+                    VpFormat.SdJwtVc.ES256,
+                    VpFormat.MsoMdoc.ES256,
                 ),
             ),
             jarConfiguration = JarConfiguration(
@@ -60,14 +59,13 @@ class WalletMetaDataTest {
     @Test
     fun `test without jar encryption`() = runTest {
         val config = SiopOpenId4VPConfig(
-            supportedClientIdPrefixes = listOf(SupportedClientIdPrefix.X509SanDns.NoValidation),
+            supportedClientIdSchemes = listOf(SupportedClientIdScheme.X509SanDns.NoValidation),
             vpConfiguration = VPConfiguration(
-                vpFormatsSupported = VpFormatsSupported(
-                    VpFormatsSupported.SdJwtVc.HAIP,
-                    VpFormatsSupported.MsoMdoc(
-                        issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                        deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                    ),
+                presentationDefinitionUriSupported = false,
+                knownPresentationDefinitionsPerScope = emptyMap(),
+                vpFormats = VpFormats(
+                    VpFormat.SdJwtVc.ES256,
+                    VpFormat.MsoMdoc.ES256,
                 ),
             ),
             jarConfiguration = JarConfiguration(
@@ -94,9 +92,9 @@ private suspend fun assertMetadata(config: SiopOpenId4VPConfig) {
             println(jsonSupport.encodeToString(it))
         }
 
-    assertExpectedVpFormats(config.vpConfiguration.vpFormatsSupported, walletMetaData)
-    assertClientIdPrefix(config.supportedClientIdPrefixes, walletMetaData)
-    assertPresentationDefinitionUriSupported(walletMetaData)
+    assertExpectedVpFormats(config.vpConfiguration.vpFormats, walletMetaData)
+    assertClientIdScheme(config.supportedClientIdSchemes, walletMetaData)
+    assertPresentationDefinitionUriSupported(config.vpConfiguration, walletMetaData)
     assertJarSigning(config.jarConfiguration.supportedAlgorithms, walletMetaData)
     assertJarEncryption(encryptionRequirement, ephemeralJarEncryptionJwks, walletMetaData)
     assertResponseTypes(walletMetaData)
@@ -143,48 +141,53 @@ private fun assertJarEncryption(
     }
 }
 
-private fun assertPresentationDefinitionUriSupported(walletMetaData: JsonObject) {
+private fun assertPresentationDefinitionUriSupported(vpConfiguration: VPConfiguration, walletMetaData: JsonObject) {
     val value = walletMetaData["presentation_definition_uri_supported"]
-    assertTrue {
-        value == null || (value is JsonPrimitive && !value.boolean)
+    if (vpConfiguration.presentationDefinitionUriSupported) {
+        assertIs<JsonPrimitive>(value)
+        assertTrue { value.boolean }
+    } else {
+        assertTrue {
+            value == null || (value is JsonPrimitive && !value.boolean)
+        }
     }
 }
 
-private fun assertClientIdPrefix(
-    supportedClientIdPrefixes: List<SupportedClientIdPrefix>,
+private fun assertClientIdScheme(
+    supportedClientIdSchemes: List<SupportedClientIdScheme>,
     walletMetaData: JsonObject,
 ) {
-    val prefixes = walletMetaData[OpenId4VPSpec.CLIENT_ID_PREFIXES_SUPPORTED]
-    if (supportedClientIdPrefixes.isNotEmpty()) {
-        assertIs<JsonArray>(prefixes)
+    val schemes = walletMetaData["client_id_schemes_supported"]
+    if (supportedClientIdSchemes.isNotEmpty()) {
+        assertIs<JsonArray>(schemes)
         assertContentEquals(
-            supportedClientIdPrefixes.map { it.prefix().value() },
-            prefixes.mapNotNull { it.jsonPrimitive.contentOrNull },
+            supportedClientIdSchemes.map { it.scheme().value() },
+            schemes.mapNotNull { it.jsonPrimitive.contentOrNull },
         )
     } else {
-        assertNull(prefixes)
+        assertNull(schemes)
     }
 }
 
 private fun assertExpectedVpFormats(
-    expectedVpFormatsSupported: VpFormatsSupported,
+    expectedVpFormats: VpFormats,
     walletMetaData: JsonObject,
 ) {
     val vpFormats = assertIs<JsonObject>(
-        walletMetaData[OpenId4VPSpec.VP_FORMATS_SUPPORTED],
-        "Missing ${OpenId4VPSpec.VP_FORMATS_SUPPORTED}",
+        walletMetaData["vp_formats_supported"],
+        "Missing vp_formats_supported",
     )
-    if (expectedVpFormatsSupported.msoMdoc != null) {
+    if (expectedVpFormats.msoMdoc != null) {
         val msoMdoc = assertNotNull(vpFormats["mso_mdoc"])
         assertIs<JsonObject>(msoMdoc)
         assertTrue { msoMdoc.isNotEmpty() }
     }
-    val sdJwtVcSupport = expectedVpFormatsSupported.sdJwtVc
+    val sdJwtVcSupport = expectedVpFormats.sdJwtVc
     if (sdJwtVcSupport != null) {
-        val sdJwtVc = assertNotNull(vpFormats["dc+sd-jwt"])
+        val sdJwtVc = assertNotNull(vpFormats["vc+sd-jwt"])
         assertIs<JsonObject>(sdJwtVc)
         val sdJwtAlgs = sdJwtVc["sd-jwt_alg_values"]
-        if (!sdJwtVcSupport.sdJwtAlgorithms.isNullOrEmpty()) {
+        if (sdJwtVcSupport.sdJwtAlgorithms.isNotEmpty()) {
             assertNotNull(sdJwtAlgs)
             assertIs<JsonArray>(sdJwtAlgs)
             assertContentEquals(
@@ -196,7 +199,7 @@ private fun assertExpectedVpFormats(
         }
 
         val kbJwtAlgs = sdJwtVc["kb-jwt_alg_values"]
-        if (!sdJwtVcSupport.kbJwtAlgorithms.isNullOrEmpty()) {
+        if (sdJwtVcSupport.kbJwtAlgorithms.isNotEmpty()) {
             assertNotNull(kbJwtAlgs)
             assertIs<JsonArray>(kbJwtAlgs)
             assertContentEquals(

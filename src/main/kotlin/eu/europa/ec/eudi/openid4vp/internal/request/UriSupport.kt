@@ -16,7 +16,6 @@
 package eu.europa.ec.eudi.openid4vp.internal.request
 
 import eu.europa.ec.eudi.openid4vp.internal.mapError
-import eu.europa.ec.eudi.openid4vp.runCatchingCancellable
 import java.net.URI
 import java.net.URL
 
@@ -24,10 +23,10 @@ import java.net.URL
  * Convenient method for parsing a string into a [URL]
  */
 internal fun String.asURL(onError: (Throwable) -> Throwable = { it }): Result<URL> =
-    runCatchingCancellable { URL(this) }.mapError(onError)
+    runCatching { URL(this) }.mapError(onError)
 
 /**
  * Convenient method for parsing a string into a [URI]
  */
 internal fun String.asURI(onError: (Throwable) -> Throwable = { it }): Result<URI> =
-    runCatchingCancellable { URI(this) }.mapError(onError)
+    runCatching { URI(this) }.mapError(onError)

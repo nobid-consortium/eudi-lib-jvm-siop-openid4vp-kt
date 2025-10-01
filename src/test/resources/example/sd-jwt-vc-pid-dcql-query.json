@@ -2,9 +2,9 @@
   "credentials": [
     {
       "id": "eu_europa_ec_eudi_pid_1",
-      "format": "dc+sd-jwt",
+      "format": "vc+sd-jwt",
       "meta": {
-        "vct_values": [ "urn:eudi:pid:1" ]
+        "vct_values": [ "urn:eu.europa.ec.eudi:pid:1" ]
       },
       "claims": [
         {

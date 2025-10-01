@@ -48,17 +48,11 @@ class ClientAuthenticatorTest {
     inner class ClientAuthenticatorCommonTest {
 
         private val cfg = SiopOpenId4VPConfig(
-            supportedClientIdPrefixes = listOf(
-                SupportedClientIdPrefix.RedirectUri,
+            supportedClientIdSchemes = listOf(
+                SupportedClientIdScheme.RedirectUri,
             ),
             vpConfiguration = VPConfiguration(
-                vpFormatsSupported = VpFormatsSupported(
-                    VpFormatsSupported.SdJwtVc.HAIP,
-                    VpFormatsSupported.MsoMdoc(
-                        issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                        deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                    ),
-                ),
+                vpFormats = VpFormats(VpFormat.SdJwtVc.ES256, VpFormat.MsoMdoc.ES256),
             ),
             clock = Clock.systemDefaultZone(),
         )
@@ -66,41 +60,35 @@ class ClientAuthenticatorTest {
 
         @Test
         fun `if client_id is missing, authentication fails`() = runTest {
-            val request = UnvalidatedRequestObject(clientId = null).unsigned()
+            val request = UnvalidatedRequestObject(clientId = null).plain()
             assertFailsWithError<RequestValidationError.MissingClientId> {
                 clientAuthenticator.authenticateClient(request)
             }
         }
 
         @Test
-        fun `if client_id prefix is invalid, authentication fails`() = runTest {
+        fun `if client_id scheme is invalid, authentication fails`() = runTest {
             val request = UnvalidatedRequestObject(
                 clientId = "bar:foo",
                 responseMode = "bar",
-            ).unsigned()
+            ).plain()
 
-            assertFailsWithError<RequestValidationError.InvalidClientIdPrefix> {
+            assertFailsWithError<RequestValidationError.InvalidClientIdScheme> {
                 clientAuthenticator.authenticateClient(request)
             }
         }
     }
 
-    @DisplayName("when handling a request with `redirect_uri` prefix")
+    @DisplayName("when handling a request with `redirect_uri` scheme")
     @Nested
     inner class ClientAuthenticatorWhenUsingRedirectUriTest {
         private val clientId = URI.create("http://localhost:8080")
         private val cfg = SiopOpenId4VPConfig(
-            supportedClientIdPrefixes = listOf(
-                SupportedClientIdPrefix.RedirectUri,
+            supportedClientIdSchemes = listOf(
+                SupportedClientIdScheme.RedirectUri,
             ),
             vpConfiguration = VPConfiguration(
-                vpFormatsSupported = VpFormatsSupported(
-                    VpFormatsSupported.SdJwtVc.HAIP,
-                    VpFormatsSupported.MsoMdoc(
-                        issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                        deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                    ),
-                ),
+                vpFormats = VpFormats(VpFormat.SdJwtVc.ES256, VpFormat.MsoMdoc.ES256),
             ),
         )
         private val clientAuthenticator = ClientAuthenticator(cfg)
@@ -110,7 +98,7 @@ class ClientAuthenticatorTest {
             runTest {
                 val request = UnvalidatedRequestObject(
                     clientId = "redirect_uri:$clientId",
-                ).unsigned()
+                ).plain()
 
                 val client = clientAuthenticator.authenticateClient(request)
                 assertEquals(AuthenticatedClient.RedirectUri(clientId), client)
@@ -123,47 +111,40 @@ class ClientAuthenticatorTest {
                 clientId = "redirect_uri:$clientId",
             ).signed(alg, key)
 
-            val error = assertFailsWithError<RequestValidationError.InvalidClientIdPrefix> {
+            val error = assertFailsWithError<RequestValidationError.InvalidClientIdScheme> {
                 clientAuthenticator.authenticateClient(request)
             }
             assertEquals("RedirectUri cannot be used in signed request", error.value)
         }
     }
 
-    @DisplayName("when handling a request with `decentralized_identifier` prefix")
+    @DisplayName("when handling a request with `did` scheme")
     @Nested
     inner class ClientAuthenticatorWhenUsingDIDTest {
-        private val originalClientId = DID.parse("did:example:123").getOrThrow()
-        private val clientId = "decentralized_identifier:$originalClientId"
-        private val keyUrl = AbsoluteDIDUrl.parse("$originalClientId#01").getOrThrow()
+        private val clientId = DID.parse("did:example:123").getOrThrow()
+        private val keyUrl = AbsoluteDIDUrl.parse("$clientId#01").getOrThrow()
         private val algAndKey = randomKey()
         private val cfg = SiopOpenId4VPConfig(
-            supportedClientIdPrefixes = listOf(
-                SupportedClientIdPrefix.DecentralizedIdentifier { url ->
+            supportedClientIdSchemes = listOf(
+                SupportedClientIdScheme.DID { url ->
                     assertEquals(keyUrl.uri, url)
                     algAndKey.second.toPublicKey()
                 },
             ),
             vpConfiguration = VPConfiguration(
-                vpFormatsSupported = VpFormatsSupported(
-                    VpFormatsSupported.SdJwtVc.HAIP,
-                    VpFormatsSupported.MsoMdoc(
-                        issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                        deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                    ),
-                ),
+                vpFormats = VpFormats(VpFormat.SdJwtVc.ES256, VpFormat.MsoMdoc.ES256),
             ),
         )
         private val clientAuthenticator = ClientAuthenticator(cfg)
         private val requestObject = UnvalidatedRequestObject(
-            clientId = clientId,
+            clientId = clientId.toString(),
         )
 
         @Test
         fun `if request is not signed, authentication fails`() = runTest {
-            val request = requestObject.unsigned()
+            val request = requestObject.plain()
 
-            val error = assertFailsWithError<RequestValidationError.InvalidClientIdPrefix> {
+            val error = assertFailsWithError<RequestValidationError.InvalidClientIdScheme> {
                 clientAuthenticator.authenticateClient(request)
             }
             assertTrue {
@@ -223,8 +204,8 @@ class ClientAuthenticatorTest {
             }
             val clientAuthenticator = ClientAuthenticator(
                 cfg.copy(
-                    supportedClientIdPrefixes = listOf(
-                        SupportedClientIdPrefix.DecentralizedIdentifier(failingResolution),
+                    supportedClientIdSchemes = listOf(
+                        SupportedClientIdScheme.DID(failingResolution),
                     ),
                 ),
             )
@@ -240,11 +221,11 @@ class ClientAuthenticatorTest {
             val (alg, key) = algAndKey
             val request = requestObject.signed(alg, key) { keyID(keyUrl.toString()) }
             val client = clientAuthenticator.authenticateClient(request)
-            assertEquals(AuthenticatedClient.DecentralizedIdentifier(originalClientId, key.toPublicKey()), client)
+            assertEquals(AuthenticatedClient.DIDClient(clientId, key.toPublicKey()), client)
         }
     }
 
-    @DisplayName("when handling a request with `verifier_attestation` prefix")
+    @DisplayName("when handling a request with `verifier_attestation` scheme")
     @Nested
     inner class ClientAuthenticatorWhenUsingVerifierAttestationTest {
 
@@ -252,17 +233,11 @@ class ClientAuthenticatorTest {
         private val algAndKey = randomKey()
 
         private val cfg = SiopOpenId4VPConfig(
-            supportedClientIdPrefixes = listOf(
-                SupportedClientIdPrefix.VerifierAttestation(AttestationIssuer.verifier),
+            supportedClientIdSchemes = listOf(
+                SupportedClientIdScheme.VerifierAttestation(AttestationIssuer.verifier),
             ),
             vpConfiguration = VPConfiguration(
-                vpFormatsSupported = VpFormatsSupported(
-                    VpFormatsSupported.SdJwtVc.HAIP,
-                    VpFormatsSupported.MsoMdoc(
-                        issuerAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                        deviceAuthAlgorithms = listOf(CoseAlgorithm(-7)),
-                    ),
-                ),
+                vpFormats = VpFormats(VpFormat.SdJwtVc.ES256, VpFormat.MsoMdoc.ES256),
             ),
             clock = Clock.systemDefaultZone(),
         )
@@ -273,9 +248,9 @@ class ClientAuthenticatorTest {
 
         @Test
         fun `if request is unsigned, authentication fails`() = runTest {
-            val request = requestObject.unsigned()
+            val request = requestObject.plain()
 
-            val error = assertFailsWithError<RequestValidationError.InvalidClientIdPrefix> {
+            val error = assertFailsWithError<RequestValidationError.InvalidClientIdScheme> {
                 clientAuthenticator.authenticateClient(request)
             }
             assertTrue {
@@ -307,7 +282,7 @@ class ClientAuthenticatorTest {
             val request = requestObject.signedWithAttestation(alg, key, verifierAttestation)
 
             val client = clientAuthenticator.authenticateClient(request)
-            assertIs<AuthenticatedClient.VerifierAttestation>(client)
+            assertIs<AuthenticatedClient.Attested>(client)
             assertEquals(clientId, client.clientId)
             assertEquals(AttestationIssuer.ID, client.claims.iss)
             assertEquals(clientId, client.claims.sub)
@@ -333,8 +308,8 @@ class ClientAuthenticatorTest {
 
             val clientAuthenticator = ClientAuthenticator(
                 cfg.copy(
-                    supportedClientIdPrefixes = listOf(
-                        SupportedClientIdPrefix.VerifierAttestation(
+                    supportedClientIdSchemes = listOf(
+                        SupportedClientIdScheme.VerifierAttestation(
                             notTrustingVerifier,
                         ),
                     ),
@@ -361,14 +336,14 @@ private inline fun <reified E : AuthorizationRequestError> assertFailsWithError(
     return assertIs<E>(exception.error)
 }
 
-private fun UnvalidatedRequestObject.unsigned(): ReceivedRequest.Unsigned =
-    ReceivedRequest.Unsigned(this)
+private fun UnvalidatedRequestObject.plain(): FetchedRequest.Plain =
+    FetchedRequest.Plain(this)
 
 private fun UnvalidatedRequestObject.signedWithAttestation(
     alg: JWSAlgorithm,
     key: JWK,
     attestation: SignedJWT,
-): ReceivedRequest.Signed = signed(alg, key) {
+): FetchedRequest.JwtSecured = signed(alg, key) {
     this.customParam("jwt", attestation.serialize())
 }
 
@@ -376,19 +351,21 @@ private fun UnvalidatedRequestObject.signed(
     alg: JWSAlgorithm,
     key: JWK,
     headerCustomization: (JWSHeader.Builder).() -> Unit = {},
-): ReceivedRequest.Signed {
-    val header = with(JWSHeader.Builder(alg)) {
-        type(JOSEObjectType(OpenId4VPSpec.AUTHORIZATION_REQUEST_OBJECT_TYPE))
-        headerCustomization()
-        build()
-    }
-    val claimsSet = toJWTClaimSet()
-    val jwt = SignedJWT(header, claimsSet).apply {
-        val signer = DefaultJWSSignerFactory().createJWSSigner(key, alg)
-        sign(signer)
-    }
-    return ReceivedRequest.Signed(jwt)
-}
+): FetchedRequest.JwtSecured = FetchedRequest.JwtSecured(
+    clientId = checkNotNull(clientId),
+    jwt = run {
+        val header = with(JWSHeader.Builder(alg)) {
+            type(JOSEObjectType("oauth-authz-req+jwt"))
+            headerCustomization()
+            build()
+        }
+        val claimsSet = toJWTClaimSet()
+        SignedJWT(header, claimsSet).apply {
+            val signer = DefaultJWSSignerFactory().createJWSSigner(key, alg)
+            sign(signer)
+        }
+    },
+)
 
 private fun UnvalidatedRequestObject.toJWTClaimSet(): JWTClaimsSet {
     val json = Json.encodeToString(this)
